@@ -56,8 +56,8 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
             val conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection())
                 as HttpURLConnection
             conn.requestMethod = "POST"
-            conn.connectTimeout = 20_000
-            conn.readTimeout = if (method == "getUpdates") 40_000 else 30_000
+            conn.connectTimeout = 10_000
+            conn.readTimeout = if (method == "getUpdates") 40_000 else 15_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(params.toString().toByteArray(Charsets.UTF_8)) }
@@ -168,7 +168,10 @@ class TelegramBotClient(
             state
         } catch (e: Exception) {
             setState(LoginState(LoginStage.FAILED,
-                "تعذر اتصال البوت: ${e.message ?: "خطأ شبكة"}."))
+                "تعذر اتصال البوت مباشرة (${e.message ?: "خطأ شبكة"}): " +
+                    "تيليغرام محظور عندك وبروكسي MTProto ما يحمل Bot API. " +
+                    "الطريقان الحقيقيان: api_id وapi_hash مرة واحدة لاحقاً " +
+                    "حتى يتصل البوت عبر MTProto، أو VPN/بروكسي SOCKS5 لهذا الطريق."))
             state
         }
     }

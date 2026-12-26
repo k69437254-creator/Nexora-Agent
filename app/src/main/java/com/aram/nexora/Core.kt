@@ -610,13 +610,11 @@ object RequirementGate {
         when (connector) {
             ConnectorId.INSTAGRAM -> if (!setup.instagramLinked) missing.add(Requirement.INSTAGRAM_LINK)
             ConnectorId.TELEGRAM -> when (setup.telegramMode) {
-                TelegramMode.BOT -> {
-                    // Bot logs in via TDLib through the saved proxy:
-                    // token + api_id/api_hash (TDLib condition) + proxy.
-                    if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
-                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
-                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
-                }
+                // Bot: token only at the gate. Route at connect: TDLib
+                // via saved MTProto proxy when api_id/api_hash are saved
+                // (auth.importBotAuthorization itself requires them —
+                // core.telegram.org), else a Bot API direct probe.
+                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
                 TelegramMode.PERSONAL -> {
                     if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
                     if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
@@ -641,11 +639,7 @@ object RequirementGate {
         if (!setup.brainReady && contract.message.isNullOrBlank()) missing.add(Requirement.BRAIN_KEY)
         if (contract.connector == ConnectorId.TELEGRAM) {
             when (setup.telegramMode) {
-                TelegramMode.BOT -> {
-                    if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
-                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
-                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
-                }
+                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
                 TelegramMode.PERSONAL -> {
                     if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
                     if (!setup.proxyConfigured) missing.add(Requirement.PROXY)

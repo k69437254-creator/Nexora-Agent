@@ -1542,11 +1542,6 @@ fun SettingsScreen() {
                     telegramStatus = when {
                         botToken.isBlank() ->
                             "ألصق توكن البوت أولاً."
-                        tgApiId.isBlank() || tgApiHash.isBlank() ->
-                            "أدخل api_id وapi_hash هنا أولاً — TDLib يشترطهما " +
-                                "مرة واحدة حتى يتصل البوت عبر بروكسيك MTProto."
-                        !SecretStore.proxyConfigured(ctx) ->
-                            "احفظ بروكسي MTProto أولاً من بطاقة البروكسي."
                         else -> "جارٍ التحقق من البوت…"
                     }
                     if (telegramStatus.startsWith("جارٍ")) {

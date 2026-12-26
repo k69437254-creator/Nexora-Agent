@@ -116,11 +116,10 @@ class BotTest {
     @Test fun modeSwitchKeepsBothOptions() {
         assertEquals(TelegramMode.PERSONAL, TelegramMode.parse(null))
         assertEquals(TelegramMode.BOT, TelegramMode.parse("BOT"))
-        // Bot logs in via TDLib through the saved MTProto proxy (never
-        // api.telegram.org, blocked in Iraq): token + api_id/api_hash
-        // (TDLib condition) + proxy.
-        val botSetup = SetupState(telegramMode = TelegramMode.BOT, botReady = true,
-            telegramReady = true, proxyConfigured = true)
+        // Bot gate: token only. Route at connect: TDLib via saved
+        // MTProto proxy when api_id/api_hash saved (protocol requires
+        // them), else Bot API direct probe with hard timeout.
+        val botSetup = SetupState(telegramMode = TelegramMode.BOT, botReady = true)
         assertTrue(RequirementGate.missingForConnect(ConnectorId.TELEGRAM, botSetup).isEmpty())
         val botNoToken = SetupState(telegramMode = TelegramMode.BOT, botReady = false,
             telegramReady = true, proxyConfigured = true)

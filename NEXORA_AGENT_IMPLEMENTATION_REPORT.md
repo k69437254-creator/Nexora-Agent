@@ -662,3 +662,10 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - 2.2.6: bot verification stops immediately with a precise in-card
   message when token/api_id/api_hash/proxy is missing, and the visible
   verifying state has a hard 75s ceiling — never hangs (live 00:40).
+- 2.2.7: honest bot routes. MTProto bot login itself requires
+  api_id/api_hash (auth.importBotAuthorization, core.telegram.org;
+  published ids are flood-blocked) — no legitimate bypass, and his
+  my.telegram.org is rate-limited. Automatic fallback: without the
+  pair, the bot probes Bot API direct (token only, 10/15s timeouts,
+  SOCKS5/HTTP proxy honoured if configured); failure names both real
+  routes precisely. With the pair + MTProto proxy saved, TDLib route.

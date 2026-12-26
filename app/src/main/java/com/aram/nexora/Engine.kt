@@ -33,16 +33,26 @@ object AgentEngine {
     private var liveJob: Job? = null
     private var telegram: TelegramProtocolClient? = null
     private var telegramBot: TelegramProtocolClient? = null
+    private var telegramBotApi: TelegramBotClient? = null
     private var whatsapp: WhatsAppProtocolClient? = null
     private var instagram: InstagramProtocolClient? = null
     private val botRepliedTo = HashSet<String>()
 
     fun clientFor(ctx: Context, connector: ConnectorId): ChatProtocolClient? = when (connector) {
         ConnectorId.TELEGRAM -> when (SecretStore.telegramMode(ctx)) {
-            // Bot via TDLib + saved MTProto proxy, never api.telegram.org.
-            TelegramMode.BOT -> telegramBot
-                ?: TelegramProtocolClient(ctx.applicationContext, botMode = true)
-                    .also { telegramBot = it; watchLogin(ctx, it) }
+            // Bot route: TDLib + saved MTProto proxy when api_id/api_hash
+            // are saved; otherwise Bot API direct (token only), probed
+            // with a hard timeout at connect.
+            TelegramMode.BOT ->
+                if (SecretStore.telegramApiId(ctx) > 0 &&
+                    SecretStore.telegramApiHash(ctx).isNotBlank() &&
+                    SecretStore.proxyConfigured(ctx)) {
+                    telegramBot ?: TelegramProtocolClient(ctx.applicationContext, botMode = true)
+                        .also { telegramBot = it; watchLogin(ctx, it) }
+                } else {
+                    telegramBotApi ?: TelegramBotClient(ctx.applicationContext)
+                        .also { telegramBotApi = it; watchLogin(ctx, it) }
+                }
             TelegramMode.PERSONAL -> telegram ?: TelegramProtocolClient(ctx.applicationContext)
                 .also { telegram = it; watchLogin(ctx, it) }
         }
@@ -113,8 +123,7 @@ object AgentEngine {
                                 "${event.message.senderName.ifBlank { "رسالة" }}: " +
                                     event.message.text.take(90))
                         }
-                        if (client is TelegramProtocolClient &&
-                            SecretStore.telegramMode(ctx) == TelegramMode.BOT) {
+                        if (SecretStore.telegramMode(ctx) == TelegramMode.BOT) {
                             onBotMessage(ctx, client, event.message)
                         }
                     }
@@ -138,11 +147,20 @@ object AgentEngine {
 
     /** Bot conversations are conducted live: private chats answered,
      *  groups only when the bot is mentioned, «توقف» stops replies. */
-    private fun onBotMessage(ctx: Context, bot: TelegramProtocolClient, msg: ProtoMessage) {
+    private fun onBotMessage(ctx: Context, bot: ChatProtocolClient, msg: ProtoMessage) {
         if (msg.outgoing) return
-        val username = bot.botUsername
+        val username = when (bot) {
+            is TelegramProtocolClient -> bot.botUsername
+            is TelegramBotClient -> bot.identity?.username.orEmpty()
+            else -> ""
+        }
+        val chatKind = when (bot) {
+            is TelegramProtocolClient -> bot.chatType(msg.chatId)
+            is TelegramBotClient -> bot.chatType(msg.chatId)
+            else -> "private"
+        }
         if (!TelegramBotLimits.shouldAutoReply(
-                bot.chatType(msg.chatId), msg.text, username, AppState.stopLatched.value)) return
+                chatKind, msg.text, username, AppState.stopLatched.value)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
         // A locked contract on another chat outranks free bot replies.
