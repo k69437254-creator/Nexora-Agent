@@ -349,10 +349,8 @@ fun OrveaApp() {
     Column(Modifier.fillMaxSize()) {
         Header(
             screen = nav.screen,
-            labels = connectors.values
-                .filter { it.phase == ConnectorPhase.CONNECTING || it.phase == ConnectorPhase.CONNECTED }
-                .map { it.label },
-            proxyUsing = proxyUsing,
+            labels = emptyList(),
+            proxyUsing = false,
             onSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
         )
         Box(Modifier.weight(1f)) {
@@ -392,7 +390,7 @@ fun OrveaApp() {
 
 @Composable
 fun Header(screen: AppScreen, labels: List<String>, proxyUsing: Boolean, onSettings: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OrveaMark(50)
             Spacer(Modifier.width(8.dp))
@@ -710,7 +708,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text(id.displayName, color = Ivory, fontSize = 18.sp, fontWeight = FontWeight.Black)
                     Text(
-                        id.arabicName + if (state.detail.isNotBlank()) " • ${state.detail}" else "",
+                        state.detail,
                         color = Muted, fontSize = 13.sp, maxLines = 1,
                     )
                 }
@@ -777,22 +775,10 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.padding(horizontal = 20.dp)) { SetupBanner(onOpenSettings) }
-        if (active != null) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusPill("يعمل داخل ${active!!.connector.displayName}", Gold)
-                Spacer(Modifier.width(10.dp))
-                Text("غرفة المراقبة", color = GoldBright, fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { onOpenLive() })
-            }
-        }
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth(),
             state = listState,
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (messages.isEmpty()) {
@@ -841,13 +827,13 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
             value = input,
             placeholder = "اكتب أمرك…",
             onValueChange = { input = it },
-            onAttach = { attachLauncher.launch(arrayOf("video/*")) },
+            onAttach = { attachLauncher.launch(arrayOf("image/*", "video/*")) },
             onStop = if (active != null) ({ AgentEngine.stopAll(ctx, "") }) else null,
             onSend = {
                 val text = input.trim()
-                if (text.isNotEmpty()) {
+                if (text.isNotEmpty() || attachmentName != null) {
                     input = ""
-                    scope.launch { handleOrder(ctx, text) }
+                    scope.launch { handleOrder(ctx, text.ifBlank { "أرسل هذه الصورة" }) }
                 }
             },
         )
@@ -951,18 +937,15 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
     AppState.addMessage(ctx, true, text)
     val selected = AppState.selected.value
     val active = AppState.activeContract.value
-    if (active != null && !IntentRouter.isStop(text)) {
-        if (IntentRouter.isCorrection(text) && IntentRouter.detectAction(text) == null) {
-            AppState.step(ctx, "وصل تصحيحك وانضم للمهمة الجارية.")
-            AppState.liveFrame(
-                AppState.liveStream.value.mode.ifBlank { "api" },
-                active.connector, AppState.liveStream.value.title,
-                AppState.liveStream.value.lines + "تصحيح: $text",
-                AppState.liveStream.value.progressPercent,
-            )
-            return
-        }
-        AppState.step(ctx, "وصل أمرك الجديد أثناء العمل.")
+    if (active != null && !IntentRouter.isStop(text) &&
+        (active.action == AgentAction.MESSAGE || active.action == AgentAction.REPLY_PERSON)) {
+        // آرام directs the running conversation: what to say and/or an
+        // image to forward — enters immediately, continuity unbroken.
+        AppState.sendGuidance(text, AppState.pendingAttachmentUri.value,
+            AppState.pendingAttachmentName.value)
+        AppState.pendingAttachmentUri.value = null
+        AppState.pendingAttachmentName.value = null
+        return
     }
     val attachmentUri = AppState.pendingAttachmentUri.value
     val attachmentName = AppState.pendingAttachmentName.value
@@ -998,7 +981,7 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
         }
         is RouteDecision.Execute -> {
             AgentEngine.execute(ctx, withAttachment(decision.contract))
-            if (decision.contract.action == AgentAction.PUBLISH) {
+            if (decision.contract.action == AgentAction.PUBLISH || decision.contract.action == AgentAction.MESSAGE || decision.contract.action == AgentAction.REPLY_PERSON) {
                 AppState.pendingAttachmentUri.value = null
                 AppState.pendingAttachmentName.value = null
             }
@@ -1008,7 +991,6 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
                 AppState.showSetupOnce(ctx, listOf(Requirement.BRAIN_KEY))
                 return
             }
-            AppState.step(ctx, "أفهم أمرك…")
             val parsed = BrainClient.parseOrder(ctx, text, selected)
             val obj = parsed.getOrElse {
                 val reply = BrainClient.chatReply(ctx, AppState.historyText(), text)
@@ -1045,7 +1027,8 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
                 message = opt("message"),
                 action = if (opt("person") != null && action == AgentAction.OTHER)
                     AgentAction.MESSAGE else action,
-                continuous = obj.optBoolean("continuous", false) || IntentRouter.wantsContinuous(text),
+                continuous = IntentRouter.continuousByDefault(action, text) || obj.optBoolean("continuous", false) || IntentRouter.wantsContinuous(text),
+                topic = IntentRouter.extractTopic(text),
                 query = opt("query") ?: IntentRouter.extractQuery(text),
                 title = opt("title") ?: IntentRouter.extractTitle(text),
                 description = opt("description") ?: IntentRouter.extractDescription(text),
@@ -1053,7 +1036,7 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
                 explicitOpenApp = action == AgentAction.OPEN,
             )
             AgentEngine.execute(ctx, withAttachment(contract))
-            if (contract.action == AgentAction.PUBLISH) {
+            if (contract.action == AgentAction.PUBLISH || contract.action == AgentAction.MESSAGE || contract.action == AgentAction.REPLY_PERSON) {
                 AppState.pendingAttachmentUri.value = null
                 AppState.pendingAttachmentName.value = null
             }
@@ -1073,6 +1056,74 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
  * Control room: continuous broadcast of the agent's own work surface inside
  * the app. Orders, corrections and stop are issued while watching.
  */
+
+/**
+ * Continuous live VIDEO of the agent's own work surface: a phone-like
+ * conversation screen rendered frame by frame (typing dots, moving
+ * cursor, scanline, live clock, real bubbles as they arrive) — never a
+ * text log, never a still, never آرام's phone screen.
+ */
+@Composable
+fun LiveVideoSurface(stream: LiveStream, chat: ProtoChat?, msgs: List<ProtoMessage>, nowMs: Long) {
+    val phase = (nowMs % 2400) / 2400f
+    Box(
+        Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(22.dp))
+            .background(Brush.verticalGradient(listOf(Color(0xFF1B0A10), Color(0xFF0B0B10), Color(0xFF16060A))))
+            .border(1.2.dp, Brush.horizontalGradient(listOf(Crimson, Gold, Crimson)), RoundedCornerShape(22.dp))
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            // moving scanline + drifting glow = unmistakably video
+            val y = size.height * phase
+            drawLine(Red.copy(alpha = 0.35f), androidx.compose.ui.geometry.Offset(0f, y),
+                androidx.compose.ui.geometry.Offset(size.width, y), strokeWidth = 2f)
+            drawCircle(Gold.copy(alpha = 0.10f), radius = size.width * 0.35f,
+                center = androidx.compose.ui.geometry.Offset(size.width * (0.2f + 0.6f * phase), size.height * 0.25f))
+            // agent cursor travelling the surface
+            val cx = size.width * (0.15f + 0.7f * ((nowMs % 3600) / 3600f))
+            val cy = size.height * (0.75f - 0.45f * ((nowMs % 3600) / 3600f))
+            drawCircle(GoldBright, radius = 7f, center = androidx.compose.ui.geometry.Offset(cx, cy))
+            drawCircle(GoldBright.copy(alpha = 0.35f), radius = 16f,
+                center = androidx.compose.ui.geometry.Offset(cx, cy))
+        }
+        Column(Modifier.fillMaxSize().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (stream.streaming) StatusPill("● LIVE", Red) else StatusPill("البث متوقف", Muted)
+                Spacer(Modifier.width(8.dp))
+                Text(chat?.title ?: stream.connector?.displayName ?: "EREN AGENT",
+                    color = Ivory, fontWeight = FontWeight.Black, fontSize = 16.sp,
+                    modifier = Modifier.weight(1f))
+                Text(SimpleDateFormat("hh:mm:ss a", Locale.ENGLISH).format(Date(nowMs)),
+                    color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(12.dp))
+            if (!stream.streaming) {
+                Text("لا عمل فعلي الآن، فلا بث. من يبدأ الوكيل شغلاً حقيقياً يظهر هنا فيديو لحظة بلحظة.",
+                    color = Muted, fontSize = 14.sp)
+            } else {
+                msgs.takeLast(6).forEach { m ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        horizontalArrangement = if (m.outgoing) Arrangement.Start else Arrangement.End) {
+                        Text(m.text, color = Ivory, fontSize = 14.sp, lineHeight = 20.sp,
+                            modifier = Modifier.widthIn(max = 300.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
+                                .border(1.dp, if (m.outgoing) Gold.copy(alpha = 0.45f) else Line,
+                                    RoundedCornerShape(16.dp))
+                                .padding(horizontal = 13.dp, vertical = 9.dp))
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                val dots = ".".repeat(1 + ((nowMs / 400) % 3).toInt())
+                Text("إيرين يعمل الآن$dots", color = GoldBright, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold)
+                stream.lines.lastOrNull()?.let {
+                    Text(it, color = Muted, fontSize = 12.sp, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun LiveScreen() {
     val ctx = LocalContext.current
@@ -1084,10 +1135,10 @@ fun LiveScreen() {
     var directReply by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(stream.streaming) {
-        while (stream.streaming) {
+    LaunchedEffect(Unit) {
+        while (true) {
             nowMs = System.currentTimeMillis()
-            kotlinx.coroutines.delay(250)
+            kotlinx.coroutines.delay(120)
         }
     }
     val elapsedSec = if (stream.startedAtMs > 0)
@@ -1138,17 +1189,7 @@ fun LiveScreen() {
                     Text("${stream.progressPercent}٪", color = Muted, fontSize = 12.sp)
                 }
                 Spacer(Modifier.height(12.dp))
-                if (stream.lines.isEmpty() || !stream.streaming) {
-                    Text(
-                        if (stream.streaming) "أعمل الآن…"
-                        else "لا عمل فعلي الآن، فلا بث. من يبدأ الوكيل شغلاً حقيقياً يظهر هنا لحظة بلحظة.",
-                        color = Muted, fontSize = 14.sp)
-                } else {
-                    stream.lines.forEach { line ->
-                        Text(line, color = Ivory, fontSize = 14.sp, lineHeight = 21.sp,
-                            modifier = Modifier.padding(vertical = 2.dp))
-                    }
-                }
+                LiveVideoSurface(stream, liveChat, liveMessages, nowMs)
             }
             result?.let { video ->
                 PanelCard {
@@ -1278,6 +1319,7 @@ fun LiveScreen() {
         }
         Composer(
             value = command,
+            onStop = if (active != null) ({ AgentEngine.stopAll(ctx, "") }) else null,
             placeholder = if (directReply && liveChat != null)
                 "رسالتك إلى ${liveChat?.title}…" else "أمر، تصحيح، أو توقف…",
             onValueChange = { command = it },

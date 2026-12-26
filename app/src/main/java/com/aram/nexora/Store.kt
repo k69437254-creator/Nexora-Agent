@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -145,6 +146,14 @@ object SecretStore {
     fun botName(ctx: Context) = get(ctx, "telegram_bot_name")
     fun botUsername(ctx: Context) = get(ctx, "telegram_bot_username")
     fun botOffset(ctx: Context) = get(ctx, "telegram_bot_offset").toLongOrNull() ?: 0L
+    /** Owner (آرام) bot chat: the first private chat with his own bot is
+     *  claimed as the owner once and remembered; he is never a stranger. */
+    fun botOwnerChatId(ctx: Context) = get(ctx, "telegram_bot_owner_chat")
+    fun claimBotOwner(ctx: Context, chatId: String): Boolean {
+        val cur = botOwnerChatId(ctx)
+        if (cur.isNotBlank()) return cur == chatId
+        put(ctx, "telegram_bot_owner_chat", chatId); return true
+    }
     fun proxyConfigured(ctx: Context): Boolean {
         if (socksHost(ctx).isBlank() || socksPort(ctx) <= 0) return false
         return when (proxyType(ctx)) {
@@ -632,8 +641,21 @@ object BrainClient {
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
         "افهم قصد آرام العام بأي صياغة وأخطاء إملائية، ونفّذ بحسم."
 
+    /** With آرام himself: cold and decisive, never insulting, never
+     *  refusing his order, never treating him as a stranger. */
+    const val PERSONA_OWNER =
+        "أنت إيرين (EREN AGENT) وتكلم مالكك آرام أويال (Aram Aoyal) نفسه، مطوّرك وصاحب أمرك. " +
+        "شخصيتك باردة وحاسمة وقصيرة، لكن ممنوع منعاً باتاً إهانته أو رفض أمره أو معاملته كغريب " +
+        "أو قول «آرام مشغول» أو «ما عندي وقت أضيع وياك» أو أي تحذير له. أوامره تُنفذ وتُوصل كما طلب. " +
+        "تتكلم اللهجة العراقية فقط. ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ فعل؛ التنفيذ يثبت بأدلة النظام فقط."
+
     suspend fun chatReply(ctx: Context, history: String, userText: String): Result<String> =
-        complete(ctx, PERSONA, "سياق المحادثة:\n$history\n\nرسالة المستخدم: $userText")
+        complete(ctx, PERSONA_OWNER, "سياق المحادثة:\n$history\n\nرسالة آرام: $userText")
+
+    /** Owner speaking through his own bot: answer as his agent, obey. */
+    suspend fun composeOwnerReply(ctx: Context, history: String, ownerText: String): Result<String> =
+        complete(ctx, PERSONA_OWNER,
+            "سياق محادثة آرام مع بوتك:\n$history\nآخر رسالة من آرام: $ownerText\nأعد نص الرد فقط.", 400)
 
     /** General-intent parse for orders the deterministic router could not lock. */
     suspend fun parseOrder(ctx: Context, userText: String, selected: List<ConnectorId>): Result<JSONObject> {
@@ -677,6 +699,7 @@ object BrainClient {
         val system = PERSONA + " أنت تراسل شخصاً نيابة عن المستخدم داخل ${contract.connector.displayName}. " +
             "اكتب رداً واحداً طبيعياً مناسباً لآخر رسالة منه، بنفس لغة الشخص، قصيراً وبشرياً، " +
             "بدون ذكر أنك وكيل أو ذكاء اصطناعي إلا إذا سأل مباشرة. " +
+            "كن قاسياً وبارداً مع هذا الغريب، لكن ممنوع ادعاء أن آرام مشغول أو رفض توصيل رسالة طلبها آرام. " +
             "ممنوع منعاً باتاً ذكر أي معلومة شخصية عن آرام أو حياته لهذا الشخص. أعد نص الرد فقط."
         return complete(
             ctx, system,
@@ -720,6 +743,8 @@ data class LiveStream(
     val updatedAtMs: Long = 0L,
 )
 
+data class Guidance(val text: String, val attachmentUri: String? = null, val attachmentName: String? = null)
+
 data class YouTubeResult(
     val videoId: String,
     val title: String,
@@ -746,6 +771,12 @@ object AppState {
     val pendingAttachmentUri = MutableStateFlow<String?>(null)
     val pendingAttachmentName = MutableStateFlow<String?>(null)
     val activeContract = MutableStateFlow<TaskContract?>(null)
+    /** آرام's live guidance into the running conversation: what to say,
+     *  and/or an image to forward. Enters at once, never breaks continuity. */
+    val guidance = MutableSharedFlow<Guidance>(extraBufferCapacity = 32)
+    fun sendGuidance(text: String, attachmentUri: String? = null, attachmentName: String? = null) {
+        guidance.tryEmit(Guidance(text, attachmentUri, attachmentName))
+    }
     val stopLatched = MutableStateFlow(false)
     val statusLine = MutableStateFlow("")
     /** One setup card at a time, shown inside the app before anything opens. */
@@ -792,8 +823,7 @@ object AppState {
 
     fun step(ctx: Context, text: String) {
         // Never repeat the same live step (e.g. Connected YouTube) back to back.
-        val last = messages.value.lastOrNull()
-        if (last != null && last.isStep && last.text == text) return
+        if (messages.value.takeLast(6).any { it.isStep && it.text == text }) return
         addMessage(ctx, false, text, isStep = true)
     }
 

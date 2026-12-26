@@ -96,6 +96,7 @@ data class TaskContract(
     val action: String = AgentAction.MESSAGE,
     val continuous: Boolean = false,
     val query: String? = null,
+    val topic: String? = null,
     val title: String? = null,
     val description: String? = null,
     val privacy: String? = null,
@@ -152,7 +153,7 @@ object IntentRouter {
     )
     private val messageVerbs = listOf(
         "راسل", "راسله", "راسلها", "ارسل", "أرسل", "دز", "دزله", "ابعت", "ابعث",
-        "كلم", "كلّم", "حاجي", "سولف وي", "سولف مع", "message", "send", "text",
+        "كلم", "كلّم", "حاجي", "احكي", "احكيله", "سولف", "سولف وي", "سولف مع", "message", "send", "text",
     )
     private val openVerbs = listOf(
         "افتح", "استخدم", "استعمل", "روح", "ادخل", "فعّل", "فعل", "اتصل",
@@ -327,6 +328,22 @@ object IntentRouter {
         return continuousWords.any { t.contains(it) }
     }
 
+    fun isOneShot(text: String): Boolean {
+        val t = text.lowercase()
+        return listOf("مرة واحدة", "مره واحده", "فقط مرة", "بس مرة", "only once", "just once")
+            .any { t.contains(it) }
+    }
+    /** آرام's rule: messaging a person is a long continuous conversation
+     *  by default — no second order, no round limit — until «توقف».
+     *  Only an explicit one-shot wording limits it to a single message. */
+    fun continuousByDefault(action: String, text: String): Boolean =
+        (action == AgentAction.MESSAGE || action == AgentAction.REPLY_PERSON) &&
+            !isOneShot(text)
+    fun extractTopic(text: String): String? {
+        val m = Regex("(?:احكيله|احكي له|احكي معاه|احكي وياه|سولف وياه|سولف معاه|تكلم معاه|تكلم وياه|حاجيه|كلمه)\\s+(?:عن|على|بخصوص)\\s+(.+)$")
+            .find(text)?.groupValues?.get(1)?.trim()
+        return m?.trim('.', '،', ',')?.ifBlank { null }
+    }
     fun wantsSelectAll(text: String): Boolean {
         val t = text.lowercase()
         return selectAllWords.any { t.contains(it) }
@@ -354,9 +371,9 @@ object IntentRouter {
         var person: String? = handle
         if (person == null) {
             val personPatterns = listOf(
-                Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+(?:\\s+[^\\s،,]+)?)\\s+(?:وگول|وقول|وگله|تقول|[:：\"«])"),
+                Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي|احكي|احكيله)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+(?:\\s+[^\\s،,]+)?)\\s+(?:وگول|وقول|وگله|تقول|[:：\"«])"),
                 Regex("(?:قم\\s+)?(?:بالرد|رد|جاوب)\\s+(?:على|علي|ل|إلى|الى)?\\s*(.+)$"),
-                Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+)"),
+                Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي|احكي|احكيله)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+)"),
                 Regex("(?:reply to|respond to|answer|message|text|send to)\\s+(.+)$"),
             )
             for (p in personPatterns) {
@@ -401,8 +418,7 @@ object IntentRouter {
             if (connector == null) return RouteDecision.NeedsBrain(t)
             val (person, message) = extractPersonMessage(t)
             if (action == AgentAction.REPLY_PERSON && person == null) return RouteDecision.NeedsBrain(t)
-            val oneShot = listOf("مرة واحدة", "مره واحده", "فقط مرة", "only once", "just once")
-                .any { lower.contains(it) }
+            val oneShot = isOneShot(t)
             return RouteDecision.Execute(
                 TaskContract(
                     id = "task-" + System.currentTimeMillis(),
@@ -413,7 +429,8 @@ object IntentRouter {
                     action = action,
                     // Replying to a person stays in that conversation and
                     // answers each new message until «توقف», unless one-shot.
-                    continuous = action == AgentAction.REPLY_PERSON && !oneShot || wantsContinuous(t),
+                    continuous = continuousByDefault(action, t) || wantsContinuous(t),
+                    topic = extractTopic(t),
                     openInbox = true,
                     replyToPerson = action == AgentAction.REPLY_PERSON,
                 )
@@ -461,7 +478,8 @@ object IntentRouter {
                     person = person,
                     message = message,
                     action = AgentAction.MESSAGE,
-                    continuous = wantsContinuous(t),
+                    continuous = continuousByDefault(AgentAction.MESSAGE, t),
+                    topic = extractTopic(t),
                     openInbox = true,
                 )
             )

@@ -40,6 +40,8 @@ class BotApiException(val code: Int, description: String) : Exception(descriptio
 interface BotTransport {
     /** Calls one Bot API method; returns the `result` object/array wrapped. */
     suspend fun call(method: String, params: JSONObject): JSONObject
+    suspend fun sendPhoto(chatId: String, bytes: ByteArray, caption: String): JSONObject =
+        throw BotApiException(400, "إرسال الصور غير متاح بهذا الناقل.")
 }
 
 /** Legacy Bot API HTTPS transport, kept only for unit tests. Production
@@ -74,6 +76,41 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
                 )
             }
             // Normalize: result may be object, array or primitive.
+            JSONObject().put("result", json.opt("result"))
+        }
+
+    override suspend fun sendPhoto(chatId: String, bytes: ByteArray, caption: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            val token = SecretStore.botToken(ctx)
+            if (token.isBlank()) throw BotApiException(401, "توكن البوت غير مدخل بعد.")
+            val url = URL("https://api.telegram.org/bot$token/sendPhoto")
+            val proxy = botProxy(ctx)
+            val conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection())
+                as HttpURLConnection
+            val boundary = "eren" + System.currentTimeMillis()
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15_000; conn.readTimeout = 60_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            conn.outputStream.use { out ->
+                fun field(name: String, value: String) {
+                    out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
+                }
+                field("chat_id", chatId)
+                if (caption.isNotBlank()) field("caption", caption.take(1024))
+                out.write("--$boundary\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".toByteArray())
+                out.write(bytes)
+                out.write("\r\n--$boundary--\r\n".toByteArray())
+            }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.readText().orEmpty()
+            val json = runCatching { JSONObject(text) }.getOrElse {
+                throw BotApiException(code, "رد غير مفهوم من تيليغرام (HTTP $code).")
+            }
+            if (!json.optBoolean("ok")) throw BotApiException(
+                json.optInt("error_code", code),
+                json.optString("description", "فشل إرسال الصورة (HTTP $code)."))
             JSONObject().put("result", json.opt("result"))
         }
 
@@ -488,6 +525,31 @@ class TelegramBotClient(
                 if (e.code == 403) TelegramBotLimits.NOT_STARTED else botErrorText(e)))
         } catch (e: Exception) {
             Result.failure(IllegalStateException("فشل إرسال البوت: ${e.message}"))
+        }
+    }
+
+    override suspend fun sendPhoto(chatId: String, uri: String, caption: String): Result<String> {
+        if (chatId !in chatsById) return Result.failure(
+            IllegalStateException(TelegramBotLimits.NOT_STARTED))
+        val c = ctx ?: return Result.failure(IllegalStateException("لا سياق لقراءة الصورة."))
+        return try {
+            val bytes = withContext(Dispatchers.IO) {
+                if (uri.startsWith("content://") || uri.startsWith("file://"))
+                    c.contentResolver.openInputStream(android.net.Uri.parse(uri))?.use { it.readBytes() }
+                else File(uri).takeIf { it.exists() }?.readBytes()
+            } ?: return Result.failure(IllegalStateException("تعذرت قراءة الصورة المرفقة."))
+            val result = transport.sendPhoto(chatId, bytes, caption).getJSONObject("result")
+            val messageId = result.optLong("message_id").toString()
+            storeMessage(ProtoMessage(messageId, chatId, true,
+                caption.ifBlank { "[صورة]" }, result.optLong("date") * 1000L,
+                identity?.name.orEmpty()))
+            bus.emit(ProtoEvent.MessageSent(chatId, messageId, System.currentTimeMillis()))
+            Result.success(messageId)
+        } catch (e: BotApiException) {
+            Result.failure(IllegalStateException(
+                if (e.code == 403) TelegramBotLimits.NOT_STARTED else botErrorText(e)))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("فشل إرسال الصورة: ${e.message}"))
         }
     }
 

@@ -3,6 +3,9 @@ package com.aram.nexora
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 
 /**
  * Background protocol layer (EREN AGENT 2.0). آرام's fixed condition:
@@ -64,6 +67,9 @@ interface ChatProtocolClient {
     suspend fun history(chatId: String, limit: Int = 30): Result<List<ProtoMessage>>
     /** Returns the real protocol message id. */
     suspend fun sendText(chatId: String, text: String): Result<String>
+    /** Forward آرام's image to this chat; returns real message id. */
+    suspend fun sendPhoto(chatId: String, uri: String, caption: String = ""): Result<String> =
+        Result.failure(IllegalStateException("إرسال الصور غير متاح بهذا الموصل بعد."))
     fun stop()
 }
 
@@ -79,6 +85,9 @@ class ConversationExecutor(
     private val onStep: (String) -> Unit = {},
     private val onSurface: (chat: ProtoChat?, messages: List<ProtoMessage>) -> Unit = { _, _ -> },
     private val isStopped: () -> Boolean = { false },
+    private val guidance: Flow<Guidance> = emptyFlow(),
+    private val isOwnerChat: (String) -> Boolean = { false },
+    private val composeOwnerReply: suspend (contract: TaskContract, last: String, history: String) -> Result<String> = composeReply,
 ) {
     data class Outcome(
         val ok: Boolean,
@@ -112,6 +121,10 @@ class ConversationExecutor(
         }
     }
 
+    private suspend fun composeFor(chat: ProtoChat, contract: TaskContract, last: String, history: String) =
+        if (isOwnerChat(chat.id)) composeOwnerReply(contract, last, history)
+        else composeReply(contract, last, history)
+
     suspend fun execute(contract: TaskContract): Outcome {
         val login = client.loginState()
         if (login.stage != LoginStage.READY) {
@@ -138,8 +151,13 @@ class ConversationExecutor(
                 val last = history.lastOrNull { !it.outgoing }?.text.orEmpty()
                 if (last.isBlank()) return Outcome(false, chat, failure =
                     "لا توجد رسالة جديدة من ${chat.title} للرد عليها.")
-                composeReply(contract, last, historyText(history)).getOrElse {
+                composeFor(chat, contract, last, historyText(history)).getOrElse {
                     return Outcome(false, chat, failure = "تعذر صياغة الرد: ${it.message}")
+                }
+            } else if (!contract.topic.isNullOrBlank()) {
+                composeFor(chat, contract, "ابدأ المحادثة معه عن: ${contract.topic}",
+                    historyText(history)).getOrElse {
+                    return Outcome(false, chat, failure = "تعذر صياغة بداية المحادثة: ${it.message}")
                 }
             } else null
 
@@ -155,14 +173,55 @@ class ConversationExecutor(
             onSurface(chat, client.history(chat.id).getOrElse { history })
         }
 
+        contract.attachmentUri?.takeIf { it.isNotBlank() }?.let { uri ->
+            val pid = client.sendPhoto(chat.id, uri).getOrElse {
+                return Outcome(false, chat, sent, "فشل إرسال الصورة: ${it.message}")
+            }
+            sent += pid
+            onStep("أرسلت الصورة إلى ${chat.title} — معرف الرسالة $pid")
+            onSurface(chat, client.history(chat.id).getOrElse { history })
+        }
+
         if (!contract.continuous) return Outcome(true, chat, sent)
 
         // Stay in this same conversation, answering each new incoming
         // message until آرام stops the work. No switching, ever.
         onStep("أبقى بمحادثة ${chat.title} وأرد كل ما يجاوب، حتى تقول توقف.")
         var lastSeenId = history.maxOfOrNull { it.atMs } ?: 0L
-        client.events.collect { event ->
+        val incoming: Flow<Any> = merge(
+            client.events.map { it as Any },
+            guidance.map { it as Any },
+        )
+        incoming.collect { item ->
             if (isStopped()) throw ConversationStopped()
+            if (item is Guidance) {
+                // آرام directs mid-conversation: say this / send this image,
+                // immediately, inside the same continuous conversation.
+                val recent = client.history(chat.id).getOrElse { history }
+                if (!item.attachmentUri.isNullOrBlank()) {
+                    val pid = client.sendPhoto(chat.id, item.attachmentUri, item.text).getOrElse {
+                        onStep("فشل إرسال الصورة: ${it.message}"); return@collect
+                    }
+                    sent += pid
+                    onStep("أرسلت صورتك إلى ${chat.title} — معرف الرسالة $pid")
+                } else if (item.text.isNotBlank()) {
+                    val directed = composeFor(chat, contract,
+                        "توجيه آرام الآن، قل للشخص بصياغة طبيعية: ${item.text}",
+                        historyText(recent)).getOrNull()
+                    if (directed.isNullOrBlank() || !ContractGuard.replyAllowed(directed)) {
+                        onStep("تعذرت صياغة توجيهك، أبقى بمحادثة ${chat.title}.")
+                        return@collect
+                    }
+                    val id = client.sendText(chat.id, directed).getOrElse {
+                        onStep("فشل إرسال توجيهك: ${it.message}"); return@collect
+                    }
+                    sent += id
+                    onStep("قلت لـ${chat.title} ما وجّهتني به — معرف الرسالة $id")
+                }
+                onSurface(chat, client.history(chat.id).getOrElse { recent })
+                return@collect
+            }
+            val event = item as ProtoEvent
             if (event is ProtoEvent.MessageArrived) {
                 val msg = event.message
                 if (msg.chatId != chat.id || msg.outgoing || msg.atMs <= lastSeenId) return@collect
@@ -170,7 +229,7 @@ class ConversationExecutor(
                 onStep("وصل رد من ${chat.title}: ${msg.text.take(80)}")
                 val recent = client.history(chat.id).getOrElse { history + msg }
                 onSurface(chat, recent)
-                val reply = composeReply(contract, msg.text, historyText(recent)).getOrNull()
+                val reply = composeFor(chat, contract, msg.text, historyText(recent)).getOrNull()
                 if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
                     onStep("تعذرت صياغة رد مناسب، أبقى منتظراً بمحادثة ${chat.title}.")
                     return@collect
@@ -189,7 +248,7 @@ class ConversationExecutor(
     }
 
     private fun historyText(messages: List<ProtoMessage>): String =
-        messages.takeLast(16).joinToString("\n") {
+        messages.takeLast(40).joinToString("\n") {
             (if (it.outgoing) "أنا: " else "${it.senderName.ifBlank { "هو" }}: ") + it.text
         }
 }

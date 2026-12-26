@@ -163,9 +163,17 @@ object AgentEngine {
                 chatKind, msg.text, username, AppState.stopLatched.value)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
-        // A locked contract on another chat outranks free bot replies.
+        // Owner: first private chat with his own bot is آرام himself,
+        // claimed once and remembered — never treated as a stranger.
+        val isOwner = chatKind == "private" && SecretStore.claimBotOwner(ctx, msg.chatId)
         val active = AppState.activeContract.value
-        if (active != null && active.connector == ConnectorId.TELEGRAM) return
+        if (active != null && active.connector == ConnectorId.TELEGRAM) {
+            // Executor owns that conversation; owner guidance joins it.
+            if (isOwner && AppState.liveChat.value?.id != msg.chatId)
+                AppState.sendGuidance(msg.text)
+            return
+        }
+        if (isOwner && IntentRouter.isStop(msg.text)) { stopAll(ctx, ""); return }
         scope.launch {
             val chat = bot.chats().getOrNull()?.firstOrNull { it.id == msg.chatId }
             AppState.liveChat.value = chat
@@ -179,7 +187,9 @@ object AgentEngine {
                 .takeLast(16).joinToString("\n") {
                     (if (it.outgoing) "البوت: " else "${it.senderName}: ") + it.text
                 }
-            val reply = BrainClient.composeReply(ctx, contract, msg.text, history).getOrNull()
+            val reply = if (isOwner)
+                BrainClient.composeOwnerReply(ctx, history, msg.text).getOrNull()
+            else BrainClient.composeReply(ctx, contract, msg.text, history).getOrNull()
             if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
                 AppState.stopLatched.value) {
                 AppState.step(ctx, "ما رديت على ${msg.senderName} — تعذرت صياغة رد مناسب أو العمل متوقف.")
@@ -452,6 +462,15 @@ object AgentEngine {
                             })
                     },
                     isStopped = { AppState.stopLatched.value },
+                    guidance = AppState.guidance,
+                    isOwnerChat = { chatId ->
+                        contract.connector == ConnectorId.TELEGRAM &&
+                            SecretStore.telegramMode(ctx) == TelegramMode.BOT &&
+                            SecretStore.botOwnerChatId(ctx) == chatId
+                    },
+                    composeOwnerReply = { _, last, history ->
+                        BrainClient.composeOwnerReply(ctx, history, last)
+                    },
                 )
                 val outcome = executor.execute(contract)
                 if (outcome.ok) {
