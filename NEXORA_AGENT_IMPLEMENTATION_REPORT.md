@@ -617,3 +617,6 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   "Aram Aoyal" everywhere (settings, notifications, persona answer);
   chat bubbles (user, agent, live room) wrap their content size
   instead of a fixed wide slab for short messages.
+- CI run #11-#13 failed: legacy NexoraCoreTest still expected an
+  unrecognised key to probe providers; updated to expect no
+  candidates (never spray) plus AQ. Gemini detection.

@@ -321,6 +321,8 @@ class NexoraCoreTest {
         assertEquals("OpenRouter", SmartKey.candidatesFor("sk-or-example").first().provider)
         assertEquals("xAI Grok", SmartKey.candidatesFor("xai-example").first().provider)
         // Unknown format still tries known providers, never invents success.
-        assertTrue(SmartKey.candidatesFor("whatever").isNotEmpty())
+        assertEquals("Google Gemini", SmartKey.candidatesFor("AQ.ExampleAuthKey").first().provider)
+        // Unrecognised format is never sprayed at any provider.
+        assertTrue(SmartKey.candidatesFor("whatever").isEmpty())
     }
 }
