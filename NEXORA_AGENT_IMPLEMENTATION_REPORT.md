@@ -669,3 +669,9 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   pair, the bot probes Bot API direct (token only, 10/15s timeouts,
   SOCKS5/HTTP proxy honoured if configured); failure names both real
   routes precisely. With the pair + MTProto proxy saved, TDLib route.
+- 2.2.8: dashboard chat root fix (live video 00:42). Questions,
+  identity and developer asks are answered by the connected brain in
+  Eren's persona (developer Aram Aoyal) with real connector state as
+  context; the repeated connector-state dump and «هذا كلام، لا أمر
+  تنفيذ» template are deleted. Orders still execute; talk never does.
+  Scenario test: هلا/تلجرام/منو انت/المطور/من قام بتطويرك.

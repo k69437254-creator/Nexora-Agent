@@ -971,11 +971,22 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
     when (val decision = IntentRouter.route(text, selected, AppState.stopLatched.value)) {
         is RouteDecision.Stop -> AgentEngine.stopAll(ctx, "")
         is RouteDecision.MentionOnly -> {
+            // Questions/identity/developer/negation: the connected brain
+            // answers in Eren's persona with the real state as context —
+            // never a template dump, never repeated (live video 00:42).
+            if (!SecretStore.brainReady(ctx)) {
+                AppState.showSetupOnce(ctx, listOf(Requirement.BRAIN_KEY))
+                return
+            }
             val states = AppState.connectors.value.values
                 .joinToString("، ") { "${it.id.displayName}: ${it.label}" }
-            AppState.addMessage(ctx, false,
-                if (active != null) "أعمل الآن داخل ${active.connector.displayName}. $states"
-                else states)
+            val reply = BrainClient.chatReply(ctx,
+                AppState.historyText() + "\nحالة الموصلات الحقيقية: $states" +
+                    (active?.let { "\nالمهمة الجارية: ${it.originalOrder}" } ?: ""),
+                text)
+            AppState.addMessage(ctx, false, reply.getOrElse {
+                "أنا إيرين، وكيلك. مطوّري Aram Aoyal. اسألني أو اكتب أمرك."
+            })
         }
         is RouteDecision.SelectConnectors -> {
             AppState.selected.value = decision.connectors
@@ -1000,11 +1011,19 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
             AppState.step(ctx, "أفهم أمرك…")
             val parsed = BrainClient.parseOrder(ctx, text, selected)
             val obj = parsed.getOrElse {
-                AppState.addMessage(ctx, false, "تعذر فهم الأمر. لم يُنفَّذ شيء.")
+                val reply = BrainClient.chatReply(ctx, AppState.historyText(), text)
+                AppState.addMessage(ctx, false, reply.getOrElse {
+                    "ما فهمت قصدك. اكتبه بصياغة ثانية."
+                })
                 return
             }
             if (!obj.optBoolean("isOrder", false)) {
-                AppState.addMessage(ctx, false, "هذا كلام، لا أمر تنفيذ.")
+                // Ordinary talk / identity / developer questions are
+                // answered by the brain in persona, not a template.
+                val reply = BrainClient.chatReply(ctx, AppState.historyText(), text)
+                AppState.addMessage(ctx, false, reply.getOrElse {
+                    "أنا إيرين، وكيلك. مطوّري Aram Aoyal."
+                })
                 return
             }
             val connectorName = obj.optString("connector", "")

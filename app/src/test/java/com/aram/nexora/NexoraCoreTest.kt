@@ -325,4 +325,21 @@ class NexoraCoreTest {
         // Unrecognised format is never sprayed at any provider.
         assertTrue(SmartKey.candidatesFor("whatever").isEmpty())
     }
+
+    @Test fun liveVideoChatScenario() {
+        // آرام live video 2026-12-27 00:42: هلا / تلجرام / منو انت /
+        // المطور / من قام بتطويرك — talk & identity go to the brain,
+        // connector name alone selects it, nothing executes as an order.
+        assertTrue(IntentRouter.route("هلا", emptyList(), false) is RouteDecision.Chat)
+        val tg = IntentRouter.route("تلجرام", emptyList(), false)
+        assertTrue(tg is RouteDecision.SelectConnectors)
+        assertEquals(listOf(ConnectorId.TELEGRAM),
+            (tg as RouteDecision.SelectConnectors).connectors)
+        assertTrue(IntentRouter.route("منو انت", emptyList(), false)
+            is RouteDecision.MentionOnly)
+        assertTrue(IntentRouter.route("المطور", listOf(ConnectorId.TELEGRAM), false)
+            !is RouteDecision.Execute)
+        assertTrue(IntentRouter.route("من قام بتطويرك", emptyList(), false)
+            !is RouteDecision.Execute)
+    }
 }
