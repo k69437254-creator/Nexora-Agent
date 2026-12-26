@@ -10,8 +10,8 @@ android {
         applicationId = "com.aram.nexora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "2.0.0"
     }
     // Release signing credentials come only from environment variables
     // (GitHub Actions secrets), never from the repository.
@@ -44,13 +44,15 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Official TDLib (Telegram MTProto) with prebuilt Android binaries.
+    implementation("dev.g000sha256:tdl-coroutines:5.0.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
 configurations.all {
     resolutionStrategy {
-        force("org.jetbrains.kotlin:kotlin-stdlib:2.1.0")
-        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.1.0")
-        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.1.0")
+        force("org.jetbrains.kotlin:kotlin-stdlib:2.2.20")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.2.20")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.2.20")
     }
 }

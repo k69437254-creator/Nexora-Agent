@@ -4,7 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -14,6 +13,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -120,7 +122,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching { AppState.loadHistory(this) }
-        runCatching { AppState.accessibilityOn.value = OrveaAccessibilityService.instance != null }
         val cairo = FontFamily(
             Font(R.font.cairo_regular, FontWeight.Normal),
             Font(R.font.cairo_bold, FontWeight.Bold),
@@ -147,31 +148,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        AppState.accessibilityOn.value = OrveaAccessibilityService.instance != null
-    }
 }
 
-/** ORVÉA mark: a champagne ring, an ivory core, four connector nodes. */
+/** VELMARA mark: champagne ring, ivory V, crown diamond. */
 @Composable
 fun OrveaMark(size: Int = 44) {
-    Canvas(Modifier.size(size.dp)) {
-        val c = Offset(this.size.width / 2, this.size.height / 2)
-        val r = this.size.minDimension / 2
-        drawCircle(
-            brush = Brush.radialGradient(listOf(Panel2, Bg2), center = c, radius = r),
-            radius = r, center = c,
+    Box(
+        Modifier.size(size.dp).clip(CircleShape)
+            .background(Brush.radialGradient(listOf(Panel2, Bg2)))
+            .border(1.2.dp, Gold, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("V", color = Ivory, fontSize = (size * 0.52f).sp, fontWeight = FontWeight.Black)
+        Box(
+            Modifier.align(Alignment.TopCenter).padding(top = 3.dp)
+                .size(5.dp).clip(RoundedCornerShape(1.dp)).background(GoldBright)
         )
-        drawCircle(color = Gold, radius = r * 0.72f, center = c, style = Stroke(width = r * 0.07f))
-        drawCircle(color = Ivory, radius = r * 0.20f, center = c)
-        val nodes = listOf(
-            Offset(c.x, c.y - r * 0.72f) to Color(0xFF2AABEE),
-            Offset(c.x + r * 0.72f, c.y) to Color(0xFF25D366),
-            Offset(c.x, c.y + r * 0.72f) to Color(0xFFE1306C),
-            Offset(c.x - r * 0.72f, c.y) to Color(0xFFFF0033),
-        )
-        nodes.forEach { (pos, color) -> drawCircle(color = color, radius = r * 0.13f, center = pos) }
     }
 }
 
@@ -179,7 +171,7 @@ fun OrveaMark(size: Int = 44) {
 fun OrveaApp() {
     var nav by remember { mutableStateOf(NavState()) }
     val connectors by AppState.connectors.collectAsState()
-    val vpnUsing by AppState.vpnUsing.collectAsState()
+    val proxyUsing by AppState.proxyUsing.collectAsState()
     val stream by AppState.liveStream.collectAsState()
     val requested by AppState.requestedScreen.collectAsState()
 
@@ -200,14 +192,15 @@ fun OrveaApp() {
             labels = connectors.values
                 .filter { it.phase == ConnectorPhase.CONNECTING || it.phase == ConnectorPhase.CONNECTED }
                 .map { it.label },
-            vpnUsing = vpnUsing,
+            proxyUsing = proxyUsing,
             onSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
         )
         Box(Modifier.weight(1f)) {
             AnimatedContent(
                 targetState = nav.screen,
                 transitionSpec = {
-                    (fadeIn() + slideInVertically { it / 24 }) togetherWith fadeOut()
+                    (fadeIn(tween(320)) + slideInVertically(tween(320)) { it / 18 } +
+                        scaleIn(tween(320), initialScale = 0.985f)) togetherWith fadeOut(tween(180))
                 },
                 label = "screen",
             ) { screen ->
@@ -237,7 +230,7 @@ fun OrveaApp() {
 }
 
 @Composable
-fun Header(screen: AppScreen, labels: List<String>, vpnUsing: Boolean, onSettings: () -> Unit) {
+fun Header(screen: AppScreen, labels: List<String>, proxyUsing: Boolean, onSettings: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OrveaMark(46)
@@ -251,7 +244,7 @@ fun Header(screen: AppScreen, labels: List<String>, vpnUsing: Boolean, onSetting
                     when (screen) {
                         AppScreen.CONNECTORS -> AppIdentity.TAGLINE
                         AppScreen.CONTROL -> "لوحة التحكم"
-                        AppScreen.LIVE -> "غرفة التحكم"
+                        AppScreen.LIVE -> "غرفة المراقبة"
                         AppScreen.SETTINGS -> "الإعدادات"
                     },
                     color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold,
@@ -266,7 +259,7 @@ fun Header(screen: AppScreen, labels: List<String>, vpnUsing: Boolean, onSetting
                     tint = Muted, modifier = Modifier.size(20.dp))
             }
         }
-        if (labels.isNotEmpty() || vpnUsing) {
+        if (labels.isNotEmpty() || proxyUsing) {
             Row(
                 Modifier.padding(top = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -274,7 +267,7 @@ fun Header(screen: AppScreen, labels: List<String>, vpnUsing: Boolean, onSetting
                 labels.forEach { label ->
                     StatusPill(label, if (label.startsWith("Connected")) Green else Gold)
                 }
-                if (vpnUsing) StatusPill("Using VPN", GoldBright)
+                if (proxyUsing) StatusPill("بروكسي تيليغرام", GoldBright)
             }
         }
     }
@@ -305,7 +298,7 @@ fun BottomBar(screen: AppScreen, onNavigate: (AppScreen) -> Unit) {
     ) {
         NavItem("الحسابات", Icons.Filled.Hub, screen == AppScreen.CONNECTORS) { onNavigate(AppScreen.CONNECTORS) }
         NavItem("التحكم", Icons.AutoMirrored.Filled.Send, screen == AppScreen.CONTROL) { onNavigate(AppScreen.CONTROL) }
-        NavItem("البث", Icons.Filled.LiveTv, screen == AppScreen.LIVE) { onNavigate(AppScreen.LIVE) }
+        NavItem("المراقبة", Icons.Filled.LiveTv, screen == AppScreen.LIVE) { onNavigate(AppScreen.LIVE) }
         NavItem("الإعدادات", Icons.Filled.Tune, screen == AppScreen.SETTINGS) { onNavigate(AppScreen.SETTINGS) }
     }
 }
@@ -327,8 +320,11 @@ fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector
 @Composable
 fun PanelCard(content: @Composable () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
-            .border(1.dp, Line, RoundedCornerShape(24.dp)).padding(20.dp)
+        Modifier.fillMaxWidth().animateContentSize(tween(300))
+            .clip(RoundedCornerShape(24.dp))
+            .background(Brush.verticalGradient(listOf(Panel2, Panel)))
+            .border(1.dp, Gold.copy(alpha = 0.22f), RoundedCornerShape(24.dp))
+            .padding(20.dp)
     ) { content() }
 }
 
@@ -352,54 +348,27 @@ fun GhostButton(text: String, color: Color = GoldBright, onClick: () -> Unit) {
 @Composable
 fun SetupBanner(onOpenSettings: () -> Unit) {
     val notice by AppState.setupNotice.collectAsState()
-    val target by AppState.setupTarget.collectAsState()
-    val ctx = LocalContext.current
     if (notice == null) return
     PanelCard {
         Text(notice!!, color = Ivory, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        GoldButton(
-            when (target) {
-                Requirement.ACCESSIBILITY -> "تفعيل إمكانية الوصول"
-                Requirement.YOUTUBE_LINK -> "ربط قناة يوتيوب"
-                else -> "فتح الإعدادات"
-            }
-        ) {
-            if (target == Requirement.ACCESSIBILITY) {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            } else onOpenSettings()
-        }
+        GoldButton("فتح الإعدادات") { onOpenSettings() }
     }
 }
 
 @Composable
 fun SetupChecklist(onOpenSettings: () -> Unit) {
     val ctx = LocalContext.current
-    val accessibilityOn by AppState.accessibilityOn.collectAsState()
-    var brainReady by remember { mutableStateOf(SecretStore.brainReady(ctx)) }
-    var youtubeLinked by remember { mutableStateOf(SecretStore.youtubeOAuthReady(ctx)) }
-    LaunchedEffect(accessibilityOn) {
-        brainReady = SecretStore.brainReady(ctx)
-        youtubeLinked = SecretStore.youtubeOAuthReady(ctx)
-    }
-    if (brainReady && accessibilityOn) return
+    val brainReady = SecretStore.brainReady(ctx)
+    val telegramReady = SecretStore.telegramReady(ctx) && SecretStore.proxyConfigured(ctx)
+    if (brainReady && telegramReady) return
     PanelCard {
         Text("الإعداد", color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black)
         Spacer(Modifier.height(14.dp))
         SetupStep("مفتاح العقل", brainReady)
-        SetupStep("إمكانية الوصول", accessibilityOn)
-        SetupStep("ربط يوتيوب", youtubeLinked, optional = true)
+        SetupStep("تيليغرام والبروكسي", telegramReady)
         Spacer(Modifier.height(14.dp))
-        GoldButton(if (!brainReady) "إضافة مفتاح العقل" else "تفعيل إمكانية الوصول") {
-            if (!brainReady) onOpenSettings()
-            else ctx.startActivity(
-                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
+        GoldButton("إكمال الإعداد") { onOpenSettings() }
     }
 }
 
@@ -438,7 +407,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
     ) {
         item {
             Text("حساباتك", color = Ivory, fontSize = 30.sp, fontWeight = FontWeight.Black)
-            Text("اختر حساباً، ثم اكتب أمرك.", color = Muted, fontSize = 14.sp)
+            Text("اختر حساباً، ثم اكتب أمرك بلوحة التحكم. الوكيل يشتغل بالخلفية.", color = Muted, fontSize = 14.sp)
         }
         item { SetupChecklist(onOpenSettings) }
         item { SetupBanner(onOpenSettings) }
@@ -453,16 +422,9 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                         RoundedCornerShape(24.dp),
                     )
                     .clickable {
-                        val missing = RequirementGate.missingForConnect(
-                            id, AgentEngine.setupState(ctx))
-                        if (missing.isNotEmpty()) {
-                            AppState.showSetupOnce(ctx, missing)
-                        } else {
-                            AppState.clearSetup()
-                            AppState.selected.value = listOf(id)
-                            AgentEngine.connect(ctx, id)
-                            onOpenControl()
-                        }
+                        AppState.selected.value = listOf(id)
+                        AgentEngine.connect(ctx, id)
+                        if (id != ConnectorId.INSTAGRAM) onOpenControl()
                     }
                     .padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -489,7 +451,8 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                         ConnectorPhase.CONNECTED -> "Connected"
                         ConnectorPhase.CONNECTING -> "Connecting"
                         ConnectorPhase.FAILED -> "حاول مجدداً"
-                        ConnectorPhase.DISCONNECTED -> "اتصال"
+                        ConnectorPhase.DISCONNECTED ->
+                            if (id == ConnectorId.INSTAGRAM) "قريباً" else "اتصال"
                     },
                     when (state.phase) {
                         ConnectorPhase.CONNECTED -> Green
@@ -503,8 +466,8 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
         }
         item {
             GhostButton("تحديد الكل") {
-                AppState.selected.value = ConnectorId.entries
-                AppState.addMessage(ctx, false, "حددت كل الحسابات. اكتب أمرك.")
+                AppState.selected.value = ConnectorId.entries.filter { it != ConnectorId.INSTAGRAM }
+                AppState.addMessage(ctx, false, "حددت الحسابات. اكتب أمرك.")
                 onOpenControl()
             }
         }
@@ -553,7 +516,7 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
             ) {
                 StatusPill("يعمل داخل ${active!!.connector.displayName}", Gold)
                 Spacer(Modifier.width(10.dp))
-                Text("مشاهدة البث", color = GoldBright, fontSize = 13.sp,
+                Text("غرفة المراقبة", color = GoldBright, fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.clickable { onOpenLive() })
             }
@@ -839,6 +802,9 @@ fun LiveScreen() {
     val elapsedSec = if (stream.startedAtMs > 0)
         ((nowMs - stream.startedAtMs) / 1000).coerceAtLeast(0) else 0
     val steps = messages.filter { it.isStep }.takeLast(8)
+    val liveChat by AppState.liveChat.collectAsState()
+    val liveMessages by AppState.liveMessages.collectAsState()
+    val liveChats by AppState.liveChats.collectAsState()
 
     Column(Modifier.fillMaxSize()) {
         Column(
@@ -847,7 +813,7 @@ fun LiveScreen() {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("غرفة التحكم", color = Ivory, fontSize = 26.sp,
+                Text("غرفة المراقبة", color = Ivory, fontSize = 26.sp,
                     fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
                 if (stream.streaming) StatusPill("LIVE", Red)
                 else StatusPill("البث متوقف", Muted)
@@ -906,6 +872,64 @@ fun LiveScreen() {
                     YouTubeEmbedPlayer(video.videoId)
                 }
             }
+            liveChat?.let { chat ->
+                PanelCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(42.dp).clip(CircleShape)
+                                .background(connectorColor(chat.let { stream.connector ?: ConnectorId.TELEGRAM }).copy(alpha = 0.16f))
+                                .border(1.dp, Gold.copy(alpha = 0.5f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(chat.title.take(1), color = GoldBright,
+                                fontSize = 19.sp, fontWeight = FontWeight.Black)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(chat.title, color = Ivory, fontWeight = FontWeight.Black,
+                                fontSize = 17.sp)
+                            Text("المحادثة التي يعمل عليها الوكيل الآن",
+                                color = Muted, fontSize = 12.sp)
+                        }
+                        if (stream.streaming) StatusPill("LIVE", Red)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    liveMessages.takeLast(14).forEach { m ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                            horizontalArrangement =
+                                if (m.outgoing) Arrangement.Start else Arrangement.End,
+                        ) {
+                            Text(
+                                m.text, color = Ivory, fontSize = 14.sp, lineHeight = 20.sp,
+                                modifier = Modifier.fillMaxWidth(0.85f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
+                                    .border(1.dp,
+                                        if (m.outgoing) Gold.copy(alpha = 0.4f) else Line,
+                                        RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (liveChat == null && liveChats.isNotEmpty()) {
+                PanelCard {
+                    Text("المحادثات", color = Ivory, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                    Spacer(Modifier.height(8.dp))
+                    liveChats.take(12).forEach { chat ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(chat.title, color = Ivory, fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            if (chat.unread > 0) StatusPill("${chat.unread}", Green)
+                        }
+                    }
+                }
+            }
             if (steps.isNotEmpty()) {
                 PanelCard {
                     Text("الخطوات", color = Ivory, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -954,7 +978,7 @@ fun MiniLiveWindow(stream: LiveStream, onExpand: () -> Unit, onClose: () -> Unit
             Text(stream.title.ifBlank { "يعمل الآن…" }, color = Ivory,
                 fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Text(
-                "غرفة التحكم" +
+                "غرفة المراقبة" +
                     if (stream.progressPercent in 0..100) " • ${stream.progressPercent}٪" else "",
                 color = Muted, fontSize = 11.sp, maxLines = 1,
             )
@@ -1000,34 +1024,47 @@ fun SettingsScreen() {
     var endpoint by remember { mutableStateOf(SecretStore.endpoint(ctx)) }
     var apiKey by remember { mutableStateOf(SecretStore.apiKey(ctx)) }
     var model by remember { mutableStateOf(SecretStore.model(ctx)) }
-    var socksHost by remember { mutableStateOf(SecretStore.socksHost(ctx)) }
-    var socksPort by remember {
+    var tgApiId by remember {
+        mutableStateOf(SecretStore.telegramApiId(ctx).takeIf { it > 0 }?.toString() ?: "")
+    }
+    var tgApiHash by remember { mutableStateOf(SecretStore.telegramApiHash(ctx)) }
+    var proxyKind by remember { mutableStateOf(SecretStore.proxyType(ctx)) }
+    var proxyHost by remember { mutableStateOf(SecretStore.socksHost(ctx)) }
+    var proxyPort by remember {
         mutableStateOf(SecretStore.socksPort(ctx).takeIf { it > 0 }?.toString() ?: "")
     }
-    var socksUser by remember { mutableStateOf(SecretStore.socksUser(ctx)) }
-    var socksPass by remember { mutableStateOf(SecretStore.socksPass(ctx)) }
+    var proxyUser by remember { mutableStateOf(SecretStore.socksUser(ctx)) }
+    var proxyPass by remember { mutableStateOf(SecretStore.socksPass(ctx)) }
+    var proxySecret by remember { mutableStateOf(SecretStore.proxySecret(ctx)) }
+    var phone by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
     var youtubeLinked by remember { mutableStateOf(SecretStore.youtubeOAuthReady(ctx)) }
     var youtubeStatus by remember {
         mutableStateOf(
             if (SecretStore.youtubeOAuthReady(ctx))
-                "مربوطة: ${SecretStore.youtubeChannelTitle(ctx)}"
-            else ""
+                "مربوطة: ${SecretStore.youtubeChannelTitle(ctx)}" else ""
         )
     }
     var status by remember { mutableStateOf("") }
     var advancedOpen by remember { mutableStateOf(endpoint.isBlank()) }
-    var vpnOpen by remember { mutableStateOf(socksHost.isNotBlank()) }
     val scope = rememberCoroutineScope()
-    val accessibilityOn by AppState.accessibilityOn.collectAsState()
+    val loginStates by AppState.loginStates.collectAsState()
+    val tgLogin = loginStates[ConnectorId.TELEGRAM]
+    val waLogin = loginStates[ConnectorId.WHATSAPP]
 
     fun saveAll() {
         SecretStore.put(ctx, "azure_endpoint", endpoint.trim())
         SecretStore.put(ctx, "azure_key", apiKey.trim())
         SecretStore.put(ctx, "azure_model", model.trim().ifBlank { "DeepSeek-V4-Pro" })
-        SecretStore.put(ctx, "socks_host", socksHost.trim())
-        SecretStore.put(ctx, "socks_port", socksPort.trim())
-        SecretStore.put(ctx, "socks_user", socksUser.trim())
-        SecretStore.put(ctx, "socks_pass", socksPass)
+        SecretStore.put(ctx, "telegram_api_id", tgApiId.trim())
+        SecretStore.put(ctx, "telegram_api_hash", tgApiHash.trim())
+        SecretStore.put(ctx, "proxy_type", proxyKind.name)
+        SecretStore.put(ctx, "socks_host", proxyHost.trim())
+        SecretStore.put(ctx, "socks_port", proxyPort.trim())
+        SecretStore.put(ctx, "socks_user", proxyUser.trim())
+        SecretStore.put(ctx, "socks_pass", proxyPass)
+        SecretStore.put(ctx, "proxy_secret", proxySecret.trim())
     }
 
     Column(
@@ -1065,19 +1102,103 @@ fun SettingsScreen() {
         }
 
         PanelCard {
-            SectionTitle("إمكانية الوصول", accessibilityOn)
+            SectionTitle("تيليغرام", tgLogin?.stage == LoginStage.READY)
             Spacer(Modifier.height(6.dp))
             Text(
-                if (accessibilityOn) "مفعّلة." else "غير مفعّلة.",
-                color = if (accessibilityOn) Green else Muted, fontSize = 14.sp,
+                tgLogin?.detail?.ifBlank { null }
+                    ?: "سجّل دخولك هنا مرة واحدة، والوكيل يشتغل بالخلفية.",
+                color = if (tgLogin?.stage == LoginStage.READY) Green else Muted,
+                fontSize = 14.sp,
             )
             Spacer(Modifier.height(12.dp))
-            GhostButton("فتح الإعدادات") {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            OrveaField("api_id", tgApiId) { tgApiId = it.filter { c -> c.isDigit() } }
+            OrveaField("api_hash", tgApiHash, password = true) { tgApiHash = it }
+            Text(
+                "من my.telegram.org ← API development tools، مرة واحدة فقط.",
+                color = Muted, fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            when (tgLogin?.stage) {
+                LoginStage.WAIT_PHONE -> {
+                    OrveaField("رقم الهاتف", phone) { phone = it }
+                    Spacer(Modifier.height(8.dp))
+                    GoldButton("إرسال الرمز") {
+                        saveAll(); AgentEngine.submitLogin(ctx, ConnectorId.TELEGRAM, "phone", phone)
+                    }
+                }
+                LoginStage.WAIT_CODE -> {
+                    OrveaField("رمز التحقق", code) { code = it.filter { c -> c.isDigit() } }
+                    Spacer(Modifier.height(8.dp))
+                    GoldButton("تأكيد") {
+                        AgentEngine.submitLogin(ctx, ConnectorId.TELEGRAM, "code", code)
+                    }
+                }
+                LoginStage.WAIT_PASSWORD -> {
+                    OrveaField("كلمة سر التحقق بخطوتين", password, password = true) { password = it }
+                    Spacer(Modifier.height(8.dp))
+                    GoldButton("تأكيد") {
+                        AgentEngine.submitLogin(ctx, ConnectorId.TELEGRAM, "password", password)
+                    }
+                }
+                LoginStage.READY -> Text(
+                    "متصل: ${tgLogin.accountName}", color = Green, fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
                 )
+                else -> GoldButton("حفظ واتصال") {
+                    saveAll(); status = "تم الحفظ."
+                    AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
+                }
             }
+        }
+
+        PanelCard {
+            SectionTitle("بروكسي تيليغرام", SecretStore.proxyConfigured(ctx))
+            Spacer(Modifier.height(12.dp))
+            ProxyKind.entries.forEach { kind ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                        .background(if (proxyKind == kind) Panel2 else Color.Transparent)
+                        .border(
+                            1.dp, if (proxyKind == kind) Gold else Line,
+                            RoundedCornerShape(16.dp),
+                        )
+                        .clickable { proxyKind = kind }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(18.dp).clip(CircleShape)
+                            .border(1.5.dp, if (proxyKind == kind) Gold else Muted, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (proxyKind == kind) Box(
+                            Modifier.size(9.dp).clip(CircleShape).background(GoldBright))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(kind.arabic, color = Ivory, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            OrveaField("الخادم", proxyHost) { proxyHost = it }
+            OrveaField("المنفذ", proxyPort) { proxyPort = it.filter { c -> c.isDigit() } }
+            if (proxyKind == ProxyKind.MTPROTO) {
+                OrveaField("المفتاح", proxySecret, password = true) { proxySecret = it }
+            } else {
+                OrveaField("المستخدم", proxyUser) { proxyUser = it }
+                OrveaField("كلمة السر", proxyPass, password = true) { proxyPass = it }
+            }
+            Spacer(Modifier.height(10.dp))
+            GoldButton("حفظ") { saveAll(); status = "تم حفظ البروكسي." }
+        }
+
+        PanelCard {
+            SectionTitle("واتساب", waLogin?.stage == LoginStage.READY)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                waLogin?.detail?.ifBlank { null }
+                    ?: "الربط كجهاز مرتبط قيد التجهيز بالمستودع.",
+                color = Muted, fontSize = 14.sp,
+            )
         }
 
         PanelCard {
@@ -1089,54 +1210,31 @@ fun SettingsScreen() {
                 color = if (youtubeLinked) Green else Muted, fontSize = 14.sp,
             )
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (!youtubeLinked) {
-                    Button(
-                        onClick = {
-                            saveAll()
-                            YouTubeOAuth.beginAuth(ctx)
-                                .onSuccess { ctx.startActivity(it) }
-                                .onFailure {
-                                    youtubeStatus = it.message ?: "خدمة ربط يوتيوب غير مفعّلة بعد."
-                                }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF0033)),
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        Text("ربط قناة يوتيوب", color = Color.White, fontWeight = FontWeight.Black)
-                    }
-                } else {
-                    GhostButton("قطع الربط", Red) {
-                        SecretStore.clearYouTubeTokens(ctx)
-                        youtubeLinked = false
-                        youtubeStatus = ""
-                    }
+            if (!youtubeLinked) {
+                Button(
+                    onClick = {
+                        saveAll()
+                        YouTubeOAuth.beginAuth(ctx)
+                            .onSuccess { ctx.startActivity(it) }
+                            .onFailure {
+                                youtubeStatus = it.message ?: "خدمة ربط يوتيوب غير مفعّلة بعد."
+                            }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF0033)),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text("ربط قناة يوتيوب", color = Color.White, fontWeight = FontWeight.Black)
                 }
-            }
-            if (!youtubeLinked && youtubeStatus.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(youtubeStatus, color = Muted, fontSize = 13.sp)
-            }
-        }
-
-        PanelCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("VPN تيليغرام", color = Ivory, fontSize = 17.sp,
-                    fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-                Text(
-                    if (vpnOpen) "إخفاء" else "إظهار", color = GoldBright,
-                    fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { vpnOpen = !vpnOpen },
-                )
-            }
-            if (vpnOpen) {
-                Spacer(Modifier.height(12.dp))
-                OrveaField("الخادم", socksHost) { socksHost = it }
-                OrveaField("المنفذ", socksPort) { socksPort = it.filter { c -> c.isDigit() } }
-                OrveaField("المستخدم", socksUser) { socksUser = it }
-                OrveaField("كلمة السر", socksPass, password = true) { socksPass = it }
-                Spacer(Modifier.height(10.dp))
-                GoldButton("حفظ") { saveAll(); status = "تم الحفظ." }
+                if (youtubeStatus.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(youtubeStatus, color = Muted, fontSize = 13.sp)
+                }
+            } else {
+                GhostButton("قطع الربط", Red) {
+                    SecretStore.clearYouTubeTokens(ctx)
+                    youtubeLinked = false
+                    youtubeStatus = ""
+                }
             }
         }
 
@@ -1150,11 +1248,11 @@ fun SettingsScreen() {
             OrveaMark(30)
             Spacer(Modifier.width(10.dp))
             Text(
-                "${AppIdentity.NAME} $versionName • آرام أويال",
-                color = Muted, fontSize = 12.sp, letterSpacing = 1.sp,
+                "${AppIdentity.NAME} $versionName",
+                color = Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold,
             )
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
     }
 }
 

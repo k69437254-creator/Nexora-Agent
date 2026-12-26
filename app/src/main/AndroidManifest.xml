@@ -7,20 +7,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
-
-    <queries>
-        <package android:name="org.telegram.messenger" />
-        <package android:name="com.whatsapp" />
-        <package android:name="com.instagram.android" />
-        <package android:name="com.google.android.youtube" />
-    </queries>
 
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="ORVÉA"
+        android:label="VELMARA"
         android:supportsRtl="true"
         android:theme="@style/Theme.Nexora">
 
@@ -45,19 +36,6 @@
                 <data android:scheme="com.aram.nexora" android:host="oauth2redirect" />
             </intent-filter>
         </activity>
-
-        <service
-            android:name=".OrveaAccessibilityService"
-            android:exported="true"
-            android:label="ORVÉA"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
 
         <service
             android:name=".AgentForegroundService"

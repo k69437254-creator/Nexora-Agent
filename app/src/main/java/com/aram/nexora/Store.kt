@@ -68,6 +68,23 @@ object SecretStore {
     fun socksPass(ctx: Context) = get(ctx, "socks_pass")
     fun brainReady(ctx: Context) = endpoint(ctx).isNotBlank() && apiKey(ctx).isNotBlank()
 
+    // Telegram background client (TDLib): آرام's own api_id/api_hash and
+    // proxy, encrypted. Saved host/port from 1.0.3 migrate as-is (same
+    // keys); type + MTProto secret are new fields he fills himself.
+    fun telegramApiId(ctx: Context) = get(ctx, "telegram_api_id").toIntOrNull() ?: 0
+    fun telegramApiHash(ctx: Context) = get(ctx, "telegram_api_hash")
+    fun telegramReady(ctx: Context) = telegramApiId(ctx) > 0 && telegramApiHash(ctx).isNotBlank()
+    fun proxyType(ctx: Context): ProxyKind =
+        runCatching { ProxyKind.valueOf(get(ctx, "proxy_type")) }.getOrDefault(ProxyKind.MTPROTO)
+    fun proxySecret(ctx: Context) = get(ctx, "proxy_secret")
+    fun proxyConfigured(ctx: Context): Boolean {
+        if (socksHost(ctx).isBlank() || socksPort(ctx) <= 0) return false
+        return when (proxyType(ctx)) {
+            ProxyKind.MTPROTO -> proxySecret(ctx).isNotBlank()
+            else -> true
+        }
+    }
+
     // YouTube Data API v3 OAuth (آرام enters his own Client ID; tokens are
     // encrypted with the same AndroidKeyStore master key, never in code/chat).
     fun youtubeClientId(ctx: Context) = get(ctx, "youtube_client_id")
@@ -147,7 +164,7 @@ object BrainClient {
     }
 
     private const val PERSONA =
-        "أنت ORVÉA، وكيل تواصل يدير حسابات المستخدم داخل التطبيقات الحقيقية. " +
+        "أنت VELMARA، وكيل تواصل يدير حسابات المستخدم داخل التطبيقات الحقيقية. " +
         "تكلم عراقي طبيعي فقط، بدون خلط لهجات، بدون زخارف وجداول إلا إذا خدمت الطلب. " +
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
         "افهم قصد المستخدم العام بأي صياغة وأخطاء إملائية."
@@ -252,8 +269,13 @@ object AppState {
     val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val connectors = MutableStateFlow(ConnectorId.entries.associateWith { ConnectorState(it) })
     val selected = MutableStateFlow<List<ConnectorId>>(emptyList())
-    val vpnUsing = MutableStateFlow(false)
-    val vpnDetail = MutableStateFlow("")
+    val proxyUsing = MutableStateFlow(false)
+    /** Per-connector protocol login state (phone/code/password/pairing). */
+    val loginStates = MutableStateFlow<Map<ConnectorId, LoginState>>(emptyMap())
+    /** Live control-room surface: the conversation the agent works now. */
+    val liveChat = MutableStateFlow<ProtoChat?>(null)
+    val liveMessages = MutableStateFlow<List<ProtoMessage>>(emptyList())
+    val liveChats = MutableStateFlow<List<ProtoChat>>(emptyList())
     val live = MutableStateFlow(LiveSnapshot())
     val liveStream = MutableStateFlow(LiveStream())
     val youtubeResult = MutableStateFlow<YouTubeResult?>(null)
@@ -261,7 +283,6 @@ object AppState {
     val pendingAttachmentName = MutableStateFlow<String?>(null)
     val activeContract = MutableStateFlow<TaskContract?>(null)
     val stopLatched = MutableStateFlow(false)
-    val accessibilityOn = MutableStateFlow(false)
     val statusLine = MutableStateFlow("")
     /** One setup card at a time, shown inside the app before anything opens. */
     val setupNotice = MutableStateFlow<String?>(null)

@@ -1,7 +1,7 @@
 package com.aram.nexora
 
 /**
- * ORVÉA core: connectors, locked task contracts, intent routing and
+ * VELMARA core: connectors, locked task contracts, intent routing and
  * the evidence guard. This file is pure Kotlin (no Android imports) so every
  * safety rule is unit-testable on the JVM.
  *
@@ -69,8 +69,10 @@ object AgentAction {
     const val REPLY_COMMENTS = "reply_comments"
     const val MANAGE_CHANNEL = "manage_channel"
     const val OPEN = "open"
+    const val OPEN_INBOX = "open_inbox"
+    const val REPLY_PERSON = "reply_person"
     const val OTHER = "other"
-    val all = setOf(MESSAGE, SEARCH, PLAY, PUBLISH, REPLY_COMMENTS, MANAGE_CHANNEL, OPEN, OTHER)
+    val all = setOf(MESSAGE, SEARCH, PLAY, PUBLISH, REPLY_COMMENTS, MANAGE_CHANNEL, OPEN, OPEN_INBOX, REPLY_PERSON, OTHER)
     fun normalize(raw: String?): String = when (raw?.trim()?.lowercase()) {
         "message", "send", "مراسلة" -> MESSAGE
         "search", "بحث" -> SEARCH
@@ -79,6 +81,8 @@ object AgentAction {
         "reply_comments", "reply-comments", "comments", "رد_تعليقات" -> REPLY_COMMENTS
         "manage_channel", "manage-channel", "channel", "إدارة_قناة" -> MANAGE_CHANNEL
         "open", "فتح" -> OPEN
+        "open_inbox", "open-inbox", "inbox", "فتح_المحادثات" -> OPEN_INBOX
+        "reply_person", "reply-person", "reply", "رد_شخص" -> REPLY_PERSON
         else -> OTHER
     }
 }
@@ -98,6 +102,8 @@ data class TaskContract(
     val attachmentUri: String? = null,
     val attachmentName: String? = null,
     val explicitOpenApp: Boolean = false,
+    val openInbox: Boolean = false,
+    val replyToPerson: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -179,10 +185,34 @@ object IntentRouter {
         "update channel", "create playlist",
     )
 
+    private val inboxNouns = listOf(
+        "المحادثات", "محادثاتي", "صندوق المحادثات", "صندوق الرسائل", "الرسائل الخاصة",
+        "الدايركت", "direct", "inbox", "chats", "conversations", "messages inbox",
+        "المحادثة", "محادثته", "محادثتها",
+    )
+    private val replyVerbs = listOf(
+        "رد على", "رد عليه", "رد عليها", "قم بالرد", "قم برد", "جاوب على", "جاوب",
+        "رد", "reply to", "reply", "respond to", "answer",
+    )
+    fun mentionsInbox(text: String): Boolean {
+        val t = text.lowercase()
+        return inboxNouns.any { t.contains(it) }
+    }
+    fun isReplyOrder(text: String): Boolean {
+        val t = text.lowercase()
+        if (replyCommentPhrases.any { t.contains(it) }) return false
+        return replyVerbs.any { t.contains(it) }
+    }
+
     /** The general action class of an order, or null for pure selection/chat. */
     fun detectAction(text: String): String? {
         val t = text.lowercase()
         if (replyCommentPhrases.any { t.contains(it) }) return AgentAction.REPLY_COMMENTS
+        // Messaging class outranks generic search/open: «افتح المحادثات ورد
+        // على فلان» is inbox navigation + reply, never Explore search.
+        if (isReplyOrder(t)) return AgentAction.REPLY_PERSON
+        if (mentionsInbox(t) && openVerbs.any { t.contains(it) }) return AgentAction.OPEN_INBOX
+        if (messageVerbs.any { t.contains(it) } && mentionsInbox(t)) return AgentAction.MESSAGE
         if (publishVerbs.any { t.contains(it) }) return AgentAction.PUBLISH
         if (manageChannelPhrases.any { t.contains(it) }) return AgentAction.MANAGE_CHANNEL
         val hasSearch = searchVerbs.any { t.contains(it) }
@@ -325,15 +355,20 @@ object IntentRouter {
         if (person == null) {
             val personPatterns = listOf(
                 Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+(?:\\s+[^\\s،,]+)?)\\s+(?:وگول|وقول|وگله|تقول|[:：\"«])"),
+                Regex("(?:قم\\s+)?(?:بالرد|رد|جاوب)\\s+(?:على|علي|ل|إلى|الى)?\\s*(.+)$"),
                 Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+)"),
-                Regex("(?:message|text|send to)\\s+([^\\s,]+)"),
+                Regex("(?:reply to|respond to|answer|message|text|send to)\\s+(.+)$"),
             )
             for (p in personPatterns) {
                 val m = p.find(text)?.groupValues?.get(1)?.trim()
                 if (!m.isNullOrBlank()) {
-                    val cleaned = m.removePrefix("ل").trim()
+                    var cleaned = m.removePrefix("ل").trim()
+                        .replace(Regex("\\s+(?:واستمر|وظل|وضل|باستمرار|دون انقطاع|بدون انقطاع|keep talking|continuously).*$", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("^(?:المحادثات|محادثاتي|الرسائل|inbox|chats|direct)\\s+", RegexOption.IGNORE_CASE), "")
+                        .trim(':', '：', '"', '«', '»', '.', '،', ',')
                     if (cleaned.isNotBlank() && ConnectorId.fromText(cleaned) == null &&
-                        cleaned !in listOf("رسالة", "رساله", "message")) {
+                        cleaned !in listOf("رسالة", "رساله", "message", "المحادثات", "محادثاتي",
+                            "الرسائل", "inbox", "chats", "direct", "عليه", "عليها", "له", "لها")) {
                         person = cleaned; break
                     }
                 }
@@ -362,6 +397,29 @@ object IntentRouter {
         // Compound orders are the root fix: «افتح/استخدم يوتيوب وابحث…» is a
         // search/play/publish order, never a mere connector selection. Any
         // real action verb outranks open/select wording in the same order.
+        if (action == AgentAction.OPEN_INBOX || action == AgentAction.REPLY_PERSON) {
+            if (connector == null) return RouteDecision.NeedsBrain(t)
+            val (person, message) = extractPersonMessage(t)
+            if (action == AgentAction.REPLY_PERSON && person == null) return RouteDecision.NeedsBrain(t)
+            val oneShot = listOf("مرة واحدة", "مره واحده", "فقط مرة", "only once", "just once")
+                .any { lower.contains(it) }
+            return RouteDecision.Execute(
+                TaskContract(
+                    id = "task-" + System.currentTimeMillis(),
+                    originalOrder = t,
+                    connector = connector,
+                    person = person,
+                    message = message,
+                    action = action,
+                    // Replying to a person stays in that conversation and
+                    // answers each new message until «توقف», unless one-shot.
+                    continuous = action == AgentAction.REPLY_PERSON && !oneShot || wantsContinuous(t),
+                    openInbox = true,
+                    replyToPerson = action == AgentAction.REPLY_PERSON,
+                )
+            )
+        }
+
         if (action != null && action != AgentAction.MESSAGE) {
             if (connector == null) return RouteDecision.NeedsBrain(t)
             val query = extractQuery(t)
@@ -404,6 +462,7 @@ object IntentRouter {
                     message = message,
                     action = AgentAction.MESSAGE,
                     continuous = wantsContinuous(t),
+                    openInbox = true,
                 )
             )
         }
@@ -430,9 +489,9 @@ object IntentRouter {
  */
 object ContractGuard {
 
-    /** Connected may be shown only after a real in-app verification. */
-    fun canShowConnected(appForegroundVerified: Boolean, accountScreenVerified: Boolean): Boolean =
-        appForegroundVerified && accountScreenVerified
+    /** Connected may be shown only after protocol authorization + own account. */
+    fun canShowConnected(authorized: Boolean, accountVerified: Boolean): Boolean =
+        authorized && accountVerified
 
     /** Never message a different person than the contract names. */
     fun personMatches(contractPerson: String?, openChatTitle: String?): Boolean {
@@ -463,9 +522,9 @@ object ContractGuard {
         return true
     }
 
-    /** A step may run only inside the contract's connector. */
-    fun stepAllowed(contract: TaskContract, foregroundPackage: String?): Boolean =
-        foregroundPackage == contract.connector.packageName
+    /** A step may run only on the contract's own protocol client. */
+    fun stepAllowed(contract: TaskContract, clientConnector: ConnectorId?): Boolean =
+        clientConnector == contract.connector
 
     /** Reply text must relate to the counterpart's last message, not be empty filler. */
     fun replyAllowed(reply: String): Boolean {
@@ -479,7 +538,7 @@ object ContractGuard {
 /** Display identity. Package and repository names stay unchanged so 1.0.3
  * installs as an update over 1.0.2. */
 object AppIdentity {
-    const val NAME = "ORVÉA"
+    const val NAME = "VELMARA"
     const val TAGLINE = "وكيل التواصل"
 }
 
@@ -498,61 +557,62 @@ data class NavState(val screen: AppScreen = AppScreen.CONNECTORS, val miniDismis
         streaming && screen != AppScreen.LIVE && !miniDismissed
 }
 
-enum class Requirement { BRAIN_KEY, ACCESSIBILITY, VPN, YOUTUBE_LINK }
+enum class Requirement { BRAIN_KEY, TELEGRAM_SETUP, PROXY, YOUTUBE_LINK, DEFERRED }
 
 data class SetupState(
     val brainReady: Boolean = false,
-    val accessibilityOn: Boolean = false,
-    val vpnConfigured: Boolean = false,
+    val telegramReady: Boolean = false,
+    val proxyConfigured: Boolean = false,
     val youtubeLinked: Boolean = false,
 ) {
-    val coreReady: Boolean get() = brainReady && accessibilityOn
+    val coreReady: Boolean get() = brainReady
 }
 
 /**
- * Requirement gate: nothing external opens before readiness. YouTube
- * search/play run inside the app and need neither the brain key, nor
- * accessibility, nor a linked channel. Channel work needs the link.
- * Telegram additionally needs its VPN configured before it may open.
+ * Requirement gate for the background architecture: nothing ever opens
+ * an external app. Telegram needs آرام's api_id/api_hash once plus his
+ * proxy (Iraq block); Instagram is deferred by his order; YouTube
+ * search/play need nothing, channel work needs the link.
  */
 object RequirementGate {
     fun missingForConnect(connector: ConnectorId, setup: SetupState): List<Requirement> {
         val missing = mutableListOf<Requirement>()
-        if (!setup.brainReady) missing.add(Requirement.BRAIN_KEY)
         when (connector) {
-            ConnectorId.YOUTUBE -> if (!setup.youtubeLinked) missing.add(Requirement.YOUTUBE_LINK)
-            else -> {
-                if (!setup.accessibilityOn) missing.add(Requirement.ACCESSIBILITY)
-                if (connector.blockedInIraq && !setup.vpnConfigured) missing.add(Requirement.VPN)
+            ConnectorId.INSTAGRAM -> missing.add(Requirement.DEFERRED)
+            ConnectorId.TELEGRAM -> {
+                if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+                if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
             }
+            ConnectorId.WHATSAPP -> Unit // pairing state is reported by its client
+            ConnectorId.YOUTUBE -> if (!setup.youtubeLinked) missing.add(Requirement.YOUTUBE_LINK)
         }
         return missing
     }
 
     fun missingForAction(contract: TaskContract, setup: SetupState): List<Requirement> {
-        if (contract.connector == ConnectorId.YOUTUBE && !contract.explicitOpenApp) {
+        if (contract.connector == ConnectorId.INSTAGRAM) return listOf(Requirement.DEFERRED)
+        if (contract.connector == ConnectorId.YOUTUBE) {
             return when (contract.action) {
-                AgentAction.SEARCH, AgentAction.PLAY -> emptyList()
-                AgentAction.MESSAGE -> emptyList() // refused honestly, nothing opens
+                AgentAction.SEARCH, AgentAction.PLAY, AgentAction.MESSAGE -> emptyList()
                 else -> if (setup.youtubeLinked) emptyList() else listOf(Requirement.YOUTUBE_LINK)
             }
         }
         val missing = mutableListOf<Requirement>()
-        if (!setup.brainReady) missing.add(Requirement.BRAIN_KEY)
-        if (!setup.accessibilityOn) missing.add(Requirement.ACCESSIBILITY)
-        if (contract.connector.blockedInIraq && !setup.vpnConfigured) missing.add(Requirement.VPN)
+        if (!setup.brainReady && contract.message.isNullOrBlank()) missing.add(Requirement.BRAIN_KEY)
+        if (contract.connector == ConnectorId.TELEGRAM) {
+            if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+            if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+        }
         return missing
     }
-
-    fun canOpenExternalApp(connector: ConnectorId, setup: SetupState): Boolean =
-        missingForConnect(connector, setup).isEmpty()
 
     /** Short, professional setup copy — no technical instructions. */
     fun notice(missing: List<Requirement>): String = when (missing.firstOrNull()) {
         Requirement.BRAIN_KEY -> "أضف مفتاح العقل أولاً من الإعدادات."
-        Requirement.ACCESSIBILITY -> "فعّل إمكانية الوصول أولاً من الإعدادات."
-        Requirement.VPN -> "تيليغرام يحتاج VPN. اضبطه من الإعدادات."
+        Requirement.TELEGRAM_SETUP -> "أدخل بيانات تيليغرام مرة واحدة من الإعدادات."
+        Requirement.PROXY -> "تيليغرام محظور بالعراق. أضف بروكسي تيليغرام من الإعدادات."
         Requirement.YOUTUBE_LINK -> "اربط قناة يوتيوب أولاً من الإعدادات."
+        Requirement.DEFERRED -> "إنستغرام قريباً — تركته لاحقاً بأمرك."
         null -> ""
     }
 }
@@ -565,74 +625,14 @@ class NoticeGate {
     @Synchronized fun clearAll() { shown.clear() }
 }
 
-/**
- * Per-connector account-screen verification from multiple UI signals
- * (visible texts, content descriptions, view ids). Connected requires the
- * right foreground package AND at least two distinct account signals AND
- * no login/verification screen. One stray text is never enough.
- */
-object AccountVerifier {
-    private val loginSignals = listOf(
-        "log in", "login", "sign in", "sign up", "create account", "تسجيل الدخول",
-        "إنشاء حساب", "انشاء حساب", "enter your phone", "phone number", "رقم هاتفك",
-        "رقم الهاتف", "verification code", "رمز التحقق", "forgot password",
-        "نسيت كلمة", "continue as", "المتابعة باسم",
-    )
-
-    private fun signalsFor(connector: ConnectorId): List<List<String>> = when (connector) {
-        ConnectorId.TELEGRAM -> listOf(
-            listOf("telegram", "تيليغرام"),
-            listOf("saved messages", "الرسائل المحفوظة", "new message", "رسالة جديدة",
-                "contacts", "جهات الاتصال", "calls", "المكالمات", "settings", "الإعدادات"),
-            listOf("search", "بحث", "chats", "المحادثات", "archived", "المؤرشفة"),
-        )
-        ConnectorId.WHATSAPP -> listOf(
-            listOf("whatsapp", "واتساب"),
-            listOf("chats", "المحادثات", "calls", "المكالمات", "communities", "المجتمعات",
-                "updates", "التحديثات", "status", "الحالة"),
-            listOf("search", "بحث", "new chat", "محادثة جديدة", "camera", "الكاميرا"),
-        )
-        ConnectorId.INSTAGRAM -> listOf(
-            listOf("instagram", "إنستغرام", "انستغرام"),
-            listOf("reels", "ريلز", "profile", "الملف الشخصي", "explore", "استكشاف",
-                "messages", "الرسائل", "direct", "المباشر"),
-            listOf("home", "الرئيسية", "search", "بحث", "create", "إنشاء", "انشاء",
-                "notifications", "الإشعارات", "الاشعارات", "story", "قصة"),
-        )
-        ConnectorId.YOUTUBE -> listOf(
-            listOf("youtube", "يوتيوب"),
-            listOf("shorts", "subscriptions", "الاشتراكات", "library", "المكتبة",
-                "history", "السجل", "you", "أنت", "انت"),
-            listOf("home", "الرئيسية", "search", "بحث", "create", "إنشاء", "انشاء"),
-        )
-    }
-
-    fun isLoginScreen(signals: List<String>): Boolean {
-        val joined = signals.joinToString(" ").lowercase()
-        return loginSignals.any { joined.contains(it) }
-    }
-
-    /** Distinct matched signal groups (0..3) for the connector. */
-    fun matchedGroups(connector: ConnectorId, signals: List<String>): Int {
-        val joined = signals.joinToString(" ").lowercase()
-        return signalsFor(connector).count { group -> group.any { joined.contains(it) } }
-    }
-
-    fun verify(connector: ConnectorId, foregroundPackage: String?, signals: List<String>): Boolean {
-        if (foregroundPackage != connector.packageName) return false
-        if (signals.isEmpty()) return false
-        if (isLoginScreen(signals)) return false
-        return matchedGroups(connector, signals) >= 2
-    }
-}
-
-/** Visible settings copy, kept short and professional. No developer setup
- * is ever asked of the user. */
+/** Visible settings copy, kept short and professional. */
 object SettingsCopy {
-    val sections = listOf("العقل", "إمكانية الوصول", "يوتيوب", "VPN تيليغرام")
+    val sections = listOf("العقل", "تيليغرام", "بروكسي تيليغرام", "واتساب", "يوتيوب")
     val fields = listOf(
         "مفتاح العقل", "حفظ", "اختبار", "إعدادات متقدمة", "نقطة الاتصال", "النموذج",
         "ربط قناة يوتيوب", "قطع الربط", "الخادم", "المنفذ", "المستخدم", "كلمة السر",
+        "المفتاح", "خادم SOCKS5 وسيط", "خادم MTProto وسيط", "خادم ويب وسيط",
+        "رقم الهاتف", "رمز التحقق", "كلمة سر التحقق بخطوتين",
     )
     val allVisible: List<String> get() = sections + fields
 }

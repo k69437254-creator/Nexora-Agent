@@ -109,8 +109,8 @@ class NexoraCoreTest {
 
     @Test fun stepOnlyInsideContractConnector() {
         val contract = TaskContract("t1", "x", ConnectorId.TELEGRAM, "فلان", "هلا")
-        assertTrue(ContractGuard.stepAllowed(contract, "org.telegram.messenger"))
-        assertFalse(ContractGuard.stepAllowed(contract, "com.whatsapp"))
+        assertTrue(ContractGuard.stepAllowed(contract, ConnectorId.TELEGRAM))
+        assertFalse(ContractGuard.stepAllowed(contract, ConnectorId.WHATSAPP))
         assertFalse(ContractGuard.stepAllowed(contract, null))
     }
 
@@ -215,7 +215,7 @@ class NexoraCoreTest {
     // ---- 1.0.3: آرام's live failures across ALL four connectors ----
 
     @Test fun identityIsOrvea() {
-        assertEquals("ORVÉA", AppIdentity.NAME)
+        assertEquals("VELMARA", AppIdentity.NAME)
     }
 
     @Test fun singleActiveScreenStructurally() {
@@ -237,33 +237,25 @@ class NexoraCoreTest {
         assertTrue(nav.atRoot)
     }
 
-    @Test fun gateBlocksEveryConnectorBeforeReadiness() {
+    @Test fun gateBackgroundArchitecture() {
         val nothing = SetupState()
-        for (id in ConnectorId.entries) {
-            assertFalse("$id must not open", RequirementGate.canOpenExternalApp(id, nothing))
-            assertTrue(RequirementGate.missingForConnect(id, nothing)
-                .contains(Requirement.BRAIN_KEY))
-        }
-        // Brain alone is not enough for the foreground apps.
-        val brainOnly = SetupState(brainReady = true)
-        for (id in listOf(ConnectorId.TELEGRAM, ConnectorId.WHATSAPP, ConnectorId.INSTAGRAM)) {
-            assertTrue("$id needs accessibility",
-                RequirementGate.missingForConnect(id, brainOnly)
-                    .contains(Requirement.ACCESSIBILITY))
-        }
-        // Telegram additionally needs its VPN configured before opening.
-        val noVpn = SetupState(brainReady = true, accessibilityOn = true)
-        assertEquals(listOf(Requirement.VPN),
-            RequirementGate.missingForConnect(ConnectorId.TELEGRAM, noVpn))
-        assertTrue(RequirementGate.missingForConnect(ConnectorId.WHATSAPP, noVpn).isEmpty())
-        assertTrue(RequirementGate.missingForConnect(ConnectorId.INSTAGRAM, noVpn).isEmpty())
-        // YouTube connect needs the linked channel, not accessibility.
+        // Telegram: api setup + proxy (Iraq), never accessibility.
+        assertEquals(listOf(Requirement.TELEGRAM_SETUP, Requirement.PROXY),
+            RequirementGate.missingForConnect(ConnectorId.TELEGRAM, nothing))
+        // Instagram deferred by آرام's order.
+        assertEquals(listOf(Requirement.DEFERRED),
+            RequirementGate.missingForConnect(ConnectorId.INSTAGRAM, nothing))
         assertEquals(listOf(Requirement.YOUTUBE_LINK),
-            RequirementGate.missingForConnect(ConnectorId.YOUTUBE, noVpn))
+            RequirementGate.missingForConnect(ConnectorId.YOUTUBE, nothing))
+        assertTrue(RequirementGate.missingForConnect(ConnectorId.WHATSAPP, nothing).isEmpty())
         val ready = SetupState(true, true, true, true)
-        for (id in ConnectorId.entries) {
-            assertTrue("$id ready", RequirementGate.canOpenExternalApp(id, ready))
+        for (id in listOf(ConnectorId.TELEGRAM, ConnectorId.WHATSAPP, ConnectorId.YOUTUBE)) {
+            assertTrue("$id ready", RequirementGate.missingForConnect(id, ready).isEmpty())
         }
+        assertTrue(RequirementGate.notice(listOf(Requirement.PROXY)).contains("بروكسي تيليغرام"))
+        assertFalse(SettingsCopy.allVisible.any { it.contains("إمكانية الوصول") })
+        assertFalse(SettingsCopy.allVisible.any { it.contains("VPN") })
+        assertTrue(SettingsCopy.allVisible.contains("خادم MTProto وسيط"))
     }
 
     @Test fun youtubeSearchPlayNeedNoSetup() {
@@ -277,45 +269,8 @@ class NexoraCoreTest {
             RequirementGate.missingForAction(publish, nothing))
         val insta = TaskContract("t", "راسل", ConnectorId.INSTAGRAM,
             person = "فلان", action = AgentAction.MESSAGE)
-        assertEquals(
-            listOf(Requirement.BRAIN_KEY, Requirement.ACCESSIBILITY),
+        assertEquals(listOf(Requirement.DEFERRED),
             RequirementGate.missingForAction(insta, nothing))
-    }
-
-    @Test fun accountVerificationPerConnector() {
-        // Real account screens: right package + multiple signals.
-        assertTrue(AccountVerifier.verify(ConnectorId.TELEGRAM, "org.telegram.messenger",
-            listOf("Telegram", "Search", "Saved Messages", "Chats")))
-        assertTrue(AccountVerifier.verify(ConnectorId.WHATSAPP, "com.whatsapp",
-            listOf("WhatsApp", "Chats", "Calls", "Communities", "Search")))
-        assertTrue(AccountVerifier.verify(ConnectorId.INSTAGRAM, "com.instagram.android",
-            listOf("Instagram", "Reels", "Profile", "Messages", "Home")))
-        assertTrue(AccountVerifier.verify(ConnectorId.YOUTUBE, "com.google.android.youtube",
-            listOf("YouTube", "Shorts", "Subscriptions", "Home", "Search")))
-        // Arabic UIs too.
-        assertTrue(AccountVerifier.verify(ConnectorId.INSTAGRAM, "com.instagram.android",
-            listOf("إنستغرام", "ريلز", "الملف الشخصي", "الرسائل")))
-        assertTrue(AccountVerifier.verify(ConnectorId.WHATSAPP, "com.whatsapp",
-            listOf("واتساب", "المحادثات", "المكالمات", "بحث")))
-    }
-
-    @Test fun noFalseConnected() {
-        // Wrong foreground package never verifies, even with perfect signals.
-        assertFalse(AccountVerifier.verify(ConnectorId.INSTAGRAM, "com.whatsapp",
-            listOf("Instagram", "Reels", "Profile", "Messages")))
-        // A single stray signal is not an account screen (آرام's Instagram case).
-        assertFalse(AccountVerifier.verify(ConnectorId.INSTAGRAM, "com.instagram.android",
-            listOf("Instagram")))
-        assertFalse(AccountVerifier.verify(ConnectorId.TELEGRAM, "org.telegram.messenger",
-            listOf("Telegram")))
-        assertFalse(AccountVerifier.verify(ConnectorId.WHATSAPP, "com.whatsapp", emptyList()))
-        // Login/verification screens never verify for any connector.
-        for (id in ConnectorId.entries) {
-            assertFalse("$id login", AccountVerifier.verify(id, id.packageName,
-                listOf(id.displayName, "Log in", "Sign up", "Search", "Home", "Chats")))
-            assertFalse("$id phone", AccountVerifier.verify(id, id.packageName,
-                listOf(id.displayName, "Enter your phone number", "Verification code")))
-        }
     }
 
     @Test fun failureNoticeShownOnce() {
@@ -330,7 +285,7 @@ class NexoraCoreTest {
 
     @Test fun settingsCopyIsSimple() {
         val visible = SettingsCopy.allVisible.joinToString(" ")
-        for (banned in listOf("Client ID", "Google Cloud", "Redirect", "SOCKS5", "OAuth", "Azure")) {
+        for (banned in listOf("Client ID", "Google Cloud", "Redirect", "OAuth", "Azure", "VPN", "إمكانية الوصول")) {
             assertFalse("settings must not show $banned", visible.contains(banned))
         }
         assertTrue(SettingsCopy.fields.contains("ربط قناة يوتيوب"))
