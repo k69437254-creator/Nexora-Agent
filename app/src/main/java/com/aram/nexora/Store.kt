@@ -223,7 +223,7 @@ object SmartKey {
             "api.deepseek" in e -> "DeepSeek"
             "api.openai" in e -> "OpenAI"
             "azure" in e || "cognitiveservices" in e -> "Azure DeepSeek"
-            key.startsWith("AIza") -> "Google Gemini"
+            isGeminiKey(key) -> "Google Gemini"
             endpoint.isNotBlank() -> "Azure DeepSeek"
             else -> ""
         }
@@ -232,9 +232,17 @@ object SmartKey {
     fun defaultModel(provider: String): String =
         all.firstOrNull { it.provider == provider }?.model ?: "DeepSeek-V4-Pro"
 
-    /** Only providers matching the key format are probed (a key is never
-     *  sprayed at unrelated providers). Ambiguous sk- tries DeepSeek/OpenAI;
-     *  unprefixed keys try the unprefixed-format providers. */
+    /** Gemini keys come in two formats: classic AIza… and the new
+     *  Google AI Studio auth keys AQ.… — both are Gemini only. */
+    fun isGeminiKey(key: String): Boolean {
+        val k = key.trim()
+        return k.startsWith("AIza") || k.startsWith("AQ.")
+    }
+
+    /** Only providers matching the key format are probed — a key is
+     *  NEVER sprayed at unrelated providers. An unrecognised format
+     *  yields no candidates at all; detectAndSave then only tries the
+     *  user's own saved endpoint (his Azure DeepSeek), nothing else. */
     fun candidatesFor(key: String): List<Candidate> {
         val k = key.trim()
         fun pick(vararg names: String) =
@@ -242,13 +250,13 @@ object SmartKey {
         return when {
             k.startsWith("sk-or-") -> pick("OpenRouter")
             k.startsWith("sk-ant-") -> pick("Anthropic Claude")
-            k.startsWith("AIza") -> pick("Google Gemini")
+            isGeminiKey(k) -> pick("Google Gemini")
             k.startsWith("gsk_") -> pick("Groq")
             k.startsWith("xai-") -> pick("xAI Grok")
             k.startsWith("pplx-") -> pick("Perplexity")
-            k.startsWith("sk-proj-") -> pick("OpenAI")
+            k.startsWith("sk-proj-") || k.startsWith("sk-svcacct-") -> pick("OpenAI")
             k.startsWith("sk-") -> pick("DeepSeek", "OpenAI")
-            else -> pick("Mistral", "Together", "DeepSeek", "OpenAI")
+            else -> emptyList()
         }
     }
 
@@ -268,36 +276,55 @@ object SmartKey {
                     "${e.message} — ما مسحت شيئاً، المفتاح ونقطة الاتصال باقيان محفوظين.")
             }
         }
-        val errors = mutableListOf<String>()
-        for (c in candidatesFor(k)) {
+        fun save(provider: String, endpoint: String, model: String): Result<String> {
+            // Keep the previous working config as a recoverable backup.
+            if (saved.key.isNotBlank() && saved.key != k) {
+                SecretStore.put(ctx, "brain_backup_key", saved.key)
+                SecretStore.put(ctx, "brain_backup_endpoint", saved.endpoint)
+                SecretStore.put(ctx, "brain_backup_model", saved.model)
+                SecretStore.put(ctx, "brain_backup_provider", saved.provider)
+            }
+            SecretStore.put(ctx, "azure_key", k)
+            SecretStore.put(ctx, "azure_endpoint", endpoint)
+            SecretStore.put(ctx, "azure_model", model)
+            SecretStore.put(ctx, "brain_provider", provider)
+            return Result.success("متصل — $provider • $model")
+        }
+        val kept = if (saved.key.isNotBlank() && saved.endpoint.isNotBlank())
+            " مفتاحك المحفوظ (${saved.provider} • ${saved.model}) باقي شغالاً وما انمسح."
+        else ""
+        val candidates = candidatesFor(k)
+        if (candidates.isEmpty()) {
+            // Unrecognised format (e.g. his Azure DeepSeek key, which only
+            // works at his own saved endpoint): try ONLY that endpoint.
+            // Never spray the key at unrelated providers.
+            if (saved.endpoint.isNotBlank()) {
+                val provider = saved.provider.ifBlank { "Azure DeepSeek" }
+                val model = saved.model.ifBlank { "DeepSeek-V4-Pro" }
+                val r = BrainClient.probeDetailed(provider, saved.endpoint, k, model)
+                if (r.isSuccess) return save(provider, saved.endpoint, model)
+                return Result.failure(IllegalStateException(
+                    (r.exceptionOrNull()?.message ?: "ما اشتغل هذا المفتاح عند نقطة اتصالك المحفوظة.") + kept))
+            }
+            return Result.failure(IllegalStateException(
+                "ما تعرّفت على صيغة هذا المفتاح، فما جرّبته عند أي مزوّد." + kept))
+        }
+        var lastError = ""
+        for (c in candidates) {
             for (model in c.models) {
                 val r = BrainClient.probeDetailed(c.provider, c.endpoint, k, model)
-                if (r.isSuccess) {
-                    // Keep the previous working config as a recoverable backup.
-                    if (saved.key.isNotBlank() && saved.key != k) {
-                        SecretStore.put(ctx, "brain_backup_key", saved.key)
-                        SecretStore.put(ctx, "brain_backup_endpoint", saved.endpoint)
-                        SecretStore.put(ctx, "brain_backup_model", saved.model)
-                        SecretStore.put(ctx, "brain_backup_provider", saved.provider)
-                    }
-                    SecretStore.put(ctx, "azure_key", k)
-                    SecretStore.put(ctx, "azure_endpoint", c.endpoint)
-                    SecretStore.put(ctx, "azure_model", model)
-                    SecretStore.put(ctx, "brain_provider", c.provider)
-                    return Result.success("متصل — ${c.provider} • $model")
-                }
-                errors += r.exceptionOrNull()?.message.orEmpty()
+                if (r.isSuccess) return save(c.provider, c.endpoint, model)
+                lastError = r.exceptionOrNull()?.message.orEmpty()
                 // Auth/quota failures will not heal by switching model.
-                val msg = errors.last()
-                if ("HTTP 401" in msg || "HTTP 403" in msg) break
+                if ("HTTP 401" in lastError || "HTTP 403" in lastError ||
+                    "HTTP 429" in lastError) break
             }
+            // A format-matched provider that rejected the key ends the
+            // search; do not spray it at the next provider.
+            if ("HTTP 401" in lastError || "HTTP 403" in lastError) break
         }
-        val kept = if (saved.key.isNotBlank())
-            " مفتاحك المحفوظ القديم (${saved.provider} • ${saved.model}) باقي كما هو وما انمسح."
-        else ""
         return Result.failure(IllegalStateException(
-            "ما اشتغل هذا المفتاح. السبب بالضبط: " +
-            errors.filter { it.isNotBlank() }.distinct().joinToString(" | ") + kept))
+            lastError.ifBlank { "ما اشتغل هذا المفتاح." } + kept))
     }
 }
 
@@ -375,26 +402,20 @@ object BrainClient {
         }.trim()
     }
 
-    /** Precise Arabic failure reason (unit-tested); never echoes the key. */
+    /** Short precise Arabic failure (unit-tested). The provider body is
+     *  NEVER included: providers echo masked fragments of the key in it,
+     *  and no part of a key may appear in errors or logs. */
     fun errorMessage(provider: String, model: String, code: Int, body: String, key: String): String {
-        val detail = runCatching {
-            val o = JSONObject(body)
-            val err = o.optJSONObject("error")
-            (err?.optString("message")?.takeIf { it.isNotBlank() }
-                ?: o.optString("message").takeIf { it.isNotBlank() }
-                ?: body.take(160)).replace(key, "***").trim()
-        }.getOrDefault(body.replace(key, "***").take(160).trim())
         val why = when (code) {
-            400 -> "الطلب أو النموذج مرفوض"
+            400 -> "المفتاح أو النموذج مرفوض"
             401 -> "المفتاح غير مقبول عند المزوّد"
-            403 -> "المفتاح ممنوع أو الخدمة غير مفعّلة لهذا المفتاح"
+            403 -> "المفتاح ممنوع أو الخدمة غير مفعّلة له"
             404 -> "النموذج غير موجود عند المزوّد"
             429 -> "تجاوزت حد الاستعمال/الحصة"
             in 500..599 -> "خلل مؤقت عند المزوّد"
             else -> "رد غير متوقع"
         }
-        return "$provider ($model): HTTP $code — $why" +
-            if (detail.isNotBlank()) " — ${detail.take(180)}" else ""
+        return "$provider ($model): $why (HTTP $code)."
     }
 
     private suspend fun call(provider: String, endpoint: String, key: String, model: String,
@@ -418,8 +439,9 @@ object BrainClient {
                     "$provider ($model): رد فارغ من المزوّد"))
                 else Result.success(reply)
             } catch (e: Exception) {
+                // No exception text: it must never carry key fragments.
                 Result.failure(IllegalStateException(
-                    "$provider ($model): ما وصلت للمزوّد — ${e.message ?: e.javaClass.simpleName}"))
+                    "$provider ($model): ما وصلت للمزوّد، تحقق من الاتصال."))
             }
         }
 

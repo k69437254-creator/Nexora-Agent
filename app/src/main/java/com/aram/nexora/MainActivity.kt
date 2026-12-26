@@ -255,31 +255,6 @@ fun OrveaMark(size: Int = 44) {
 }
 
 
-/** Wings of Freedom emblem, drawn in-app with original geometry. */
-@Composable
-fun WingsEmblem(size: Int = 30) {
-    Canvas(Modifier.size(size.dp)) {
-        val w = this.size.width; val h = this.size.height
-        fun wing(sign: Float, color: Color) {
-            for (i in 0..3) {
-                val y = h * (0.30f + i * 0.15f)
-                val len = w * (0.46f - i * 0.055f)
-                val path = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(w / 2f, y)
-                    quadraticBezierTo(w / 2f + sign * len * 0.55f, y - h * 0.16f,
-                        w / 2f + sign * len, y - h * 0.05f)
-                    quadraticBezierTo(w / 2f + sign * len * 0.5f, y + h * 0.06f,
-                        w / 2f, y + h * 0.07f)
-                    close()
-                }
-                drawPath(path, color.copy(alpha = 0.95f - i * 0.13f))
-            }
-        }
-        wing(-1f, GoldBright); wing(1f, Color(0xFFD8DDE6))
-        drawCircle(Crimson, radius = w * 0.075f, center = center)
-        drawCircle(Gold, radius = w * 0.075f, center = center, style = Stroke(w * 0.03f))
-    }
-}
 
 /** Attack-on-Titan-inspired atmosphere: stone walls, fog and embers.
  *  Original drawing only — no protected anime assets. */
@@ -419,8 +394,6 @@ fun Header(screen: AppScreen, labels: List<String>, proxyUsing: Boolean, onSetti
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OrveaMark(50)
-            Spacer(Modifier.width(8.dp))
-            WingsEmblem(38)
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -1442,12 +1415,15 @@ fun SettingsScreen() {
                 Text(brainLabel, color = Green, fontSize = 13.sp,
                     fontWeight = FontWeight.Bold)
             }
+            // Verification result lives HERE, inside the brain card
+            // under the key field/button — never at the list bottom.
+            var brainStatus by remember { mutableStateOf("") }
             Spacer(Modifier.height(10.dp))
             GoldButton("حفظ واتصال") {
-                status = "جارٍ اكتشاف المفتاح والاتصال…"
+                brainStatus = "جارٍ اكتشاف المفتاح والاتصال…"
                 scope.launch {
                     val r = SmartKey.detectAndSave(ctx, apiKey)
-                    status = r.getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
+                    brainStatus = r.getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
                     // Refresh from what is actually saved; on failure the
                     // field returns to the preserved saved key.
                     val cfg = SecretStore.brainConfig(ctx)
@@ -1455,6 +1431,11 @@ fun SettingsScreen() {
                     brainLabel = if (cfg.key.isNotBlank() && cfg.endpoint.isNotBlank())
                         "متصل — ${cfg.provider} • ${cfg.model}" else ""
                 }
+            }
+            if (brainStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(brainStatus, color = GoldBright, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold, lineHeight = 19.sp)
             }
         }
 

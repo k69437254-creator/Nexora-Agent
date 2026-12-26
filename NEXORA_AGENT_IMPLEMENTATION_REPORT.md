@@ -584,3 +584,28 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   sparks; glass cards with glowing gold/crimson borders and accent
   line; crimson-to-gold gradient buttons; glass bottom bar. No
   function removed.
+
+## EREN AGENT 2.2.2 — AQ. Gemini keys, no key spraying (2026-12-26)
+- Live on آرام's phone 2.2.1: neither his Gemini key nor DeepSeek key
+  worked; the failure message tried Mistral/Together/DeepSeek/OpenAI
+  (all HTTP 401) and echoed masked key fragments. Root cause: his
+  Gemini key is the new Google AI Studio auth format `AQ.…`, which
+  detection did not recognise, so it fell into the unprefixed branch
+  and was sprayed at four unrelated providers; his Azure DeepSeek key
+  likewise only works at his own saved endpoint, not api.deepseek.com.
+- Fix: `AQ.` and `AIza` both detect as Google Gemini only (native
+  generateContent, model fallbacks). Unrecognised formats yield NO
+  candidates and are tried only at the user's own saved endpoint
+  (Azure DeepSeek) — never sprayed. A format-matched rejection ends
+  the search. Error messages are one short Arabic line; provider
+  bodies are never included, so no key fragment can appear in errors
+  or logs. Saved Azure config still shows connected and is never
+  erased by a failed new key.
+- آرام's order same version: Wings of Freedom emblem removed from
+  the header entirely (function deleted, no other change).
+- versionCode 12, versionName 2.2.2. BrainTest covers AQ. detection,
+  empty candidates for unrecognised formats, migration, and key
+  fragment redaction. CI is not phone proof; آرام's live test judges.
+- آرام's order same version: key verification result and connection
+  status now appear inside the brain card directly under the key
+  field / save button, not at the bottom of the settings list.

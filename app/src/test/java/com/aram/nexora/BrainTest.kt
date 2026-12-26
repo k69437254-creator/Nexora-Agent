@@ -21,7 +21,15 @@ class BrainTest {
             SmartKey.candidatesFor("sk-proj-example").map { it.provider })
         assertEquals(listOf("DeepSeek", "OpenAI"),
             SmartKey.candidatesFor("sk-example").map { it.provider })
-        assertTrue(SmartKey.candidatesFor("unprefixed").isNotEmpty())
+        // New Google AI Studio auth keys (AQ.…) are Gemini only.
+        assertEquals(listOf("Google Gemini"),
+            SmartKey.candidatesFor("AQ.ExampleAuthKey").map { it.provider })
+        assertTrue(SmartKey.isGeminiKey("AQ.ExampleAuthKey"))
+        assertTrue(SmartKey.isGeminiKey("AIzaSyExample"))
+        assertEquals("Google Gemini", SmartKey.providerForEndpoint("", "AQ.ExampleAuthKey"))
+        // Unrecognised format: NO provider is probed (never sprayed).
+        assertTrue(SmartKey.candidatesFor("unprefixed").isEmpty())
+        assertTrue(SmartKey.candidatesFor("3jExampleAzureStyleKey").isEmpty())
         // Gemini has model fallbacks, native endpoint.
         val gemini = SmartKey.candidatesFor("AIzaSyExample").first()
         assertTrue(gemini.endpoint.contains("generativelanguage.googleapis.com"))
@@ -76,11 +84,15 @@ class BrainTest {
     }
 
     @Test fun preciseErrorNeverEchoesKey() {
+        // Provider bodies echo masked key fragments; none may survive.
         val msg = BrainClient.errorMessage("Google Gemini", "gemini-2.5-flash", 400,
-            """{"error":{"message":"API key not valid: AIzaSECRET"}}""", "AIzaSECRET")
+            """{"error":{"message":"API key not valid: AQ.SECRET****wxyz"}}""", "AQ.SECRETwxyz")
         assertTrue(msg.contains("HTTP 400"))
         assertTrue(msg.contains("Google Gemini"))
-        assertFalse(msg.contains("AIzaSECRET"))
+        assertFalse(msg.contains("SECRET"))
+        assertFalse(msg.contains("wxyz"))
+        assertFalse(msg.contains("AQ."))
+        assertTrue(msg.length < 90)
         assertTrue(BrainClient.errorMessage("Groq", "m", 429, "{}", "k")
             .contains("الحصة"))
     }
