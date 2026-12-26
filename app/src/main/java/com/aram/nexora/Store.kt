@@ -46,27 +46,81 @@ object SecretStore {
             .putString(name, "$iv:$ct").apply()
     }
 
+    private val encryptedShape = Regex("^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$")
+
+    private fun decrypt(raw: String): String? = try {
+        val (ivB64, ctB64) = raw.split(":", limit = 2)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(),
+            GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
+        String(cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)), Charsets.UTF_8)
+    } catch (e: Throwable) { null }
+
+    /** Reads current encrypted values and legacy plaintext values alike.
+     *  A value that merely fails to decrypt is never treated as empty
+     *  when it is plainly not in encrypted shape (old storage formats). */
     fun get(ctx: Context, name: String): String {
-        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(name, null) ?: return ""
-        return try {
-            val (ivB64, ctB64) = raw.split(":", limit = 2)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE, key(),
-                GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
-            )
-            String(cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)), Charsets.UTF_8)
-        } catch (e: Throwable) { "" }
+        for (prefs in listOf(PREFS, "nexora_settings", "settings", "nexora")) {
+            val raw = ctx.getSharedPreferences(prefs, Context.MODE_PRIVATE)
+                .getString(name, null) ?: continue
+            if (raw.isBlank()) continue
+            decrypt(raw)?.let { return it }
+            if (!encryptedShape.matches(raw.trim())) return raw
+        }
+        return ""
     }
 
-    fun endpoint(ctx: Context) = get(ctx, "azure_endpoint")
-    fun apiKey(ctx: Context) = get(ctx, "azure_key")
-    fun model(ctx: Context) = get(ctx, "azure_model").ifBlank { "DeepSeek-V4-Pro" }
+    private fun firstOf(ctx: Context, names: List<String>): String =
+        names.firstNotNullOfOrNull { get(ctx, it).takeIf { v -> v.isNotBlank() } }.orEmpty()
+
+    data class BrainConfig(val endpoint: String, val key: String,
+                           val model: String, val provider: String)
+
+    /** Pure migration resolver (unit-tested): canonical values always win,
+     *  legacy aliases only fill gaps, nothing is ever cleared. */
+    fun resolveBrain(values: Map<String, String>): BrainConfig {
+        fun first(vararg names: String) =
+            names.firstNotNullOfOrNull { values[it]?.trim()?.takeIf { v -> v.isNotBlank() } }.orEmpty()
+        val endpoint = first("azure_endpoint", "brain_endpoint", "endpoint",
+            "deepseek_endpoint", "azure_deepseek_endpoint", "api_endpoint", "base_url")
+        val key = first("azure_key", "brain_key", "api_key", "deepseek_key",
+            "azure_deepseek_key", "brain_api_key", "key")
+        var provider = first("brain_provider", "provider", "brain_name")
+        if (provider.isBlank()) provider = SmartKey.providerForEndpoint(endpoint, key)
+        var model = first("azure_model", "brain_model", "model", "deepseek_model")
+        if (model.isBlank()) model = SmartKey.defaultModel(provider)
+        return BrainConfig(endpoint, key, model, provider)
+    }
+
+    /** Migrates every legacy brain format into canonical encrypted keys.
+     *  Only fills blanks / re-encrypts; a failed detection never erases. */
+    fun brainConfig(ctx: Context): BrainConfig {
+        val names = listOf("azure_endpoint","brain_endpoint","endpoint","deepseek_endpoint",
+            "azure_deepseek_endpoint","api_endpoint","base_url","azure_key","brain_key",
+            "api_key","deepseek_key","azure_deepseek_key","brain_api_key","key",
+            "azure_model","brain_model","model","deepseek_model","brain_provider","provider","brain_name")
+        val cfg = resolveBrain(names.associateWith { get(ctx, it) })
+        runCatching {
+            if (cfg.endpoint.isNotBlank() && get(ctx, "azure_endpoint") != cfg.endpoint)
+                put(ctx, "azure_endpoint", cfg.endpoint)
+            if (cfg.key.isNotBlank() && get(ctx, "azure_key") != cfg.key)
+                put(ctx, "azure_key", cfg.key)
+            if (cfg.model.isNotBlank() && get(ctx, "azure_model") != cfg.model)
+                put(ctx, "azure_model", cfg.model)
+            if (cfg.provider.isNotBlank() && get(ctx, "brain_provider") != cfg.provider)
+                put(ctx, "brain_provider", cfg.provider)
+        }
+        return cfg
+    }
+
+    fun endpoint(ctx: Context) = brainConfig(ctx).endpoint
+    fun apiKey(ctx: Context) = brainConfig(ctx).key
+    fun model(ctx: Context) = brainConfig(ctx).model
     fun socksHost(ctx: Context) = get(ctx, "socks_host")
     fun socksPort(ctx: Context) = get(ctx, "socks_port").toIntOrNull() ?: 0
     fun socksUser(ctx: Context) = get(ctx, "socks_user")
     fun socksPass(ctx: Context) = get(ctx, "socks_pass")
-    fun brainReady(ctx: Context) = endpoint(ctx).isNotBlank() && apiKey(ctx).isNotBlank()
+    fun brainReady(ctx: Context) = brainConfig(ctx).let { it.endpoint.isNotBlank() && it.key.isNotBlank() }
 
     // Telegram background client (TDLib): آرام's own api_id/api_hash and
     // proxy, encrypted. Saved host/port from 1.0.3 migrate as-is (same
@@ -107,7 +161,7 @@ object SecretStore {
     fun instagramReady(ctx: Context) =
         get(ctx, "instagram_access_token").isNotBlank() &&
             get(ctx, "instagram_user_id").isNotBlank()
-    fun brainProvider(ctx: Context) = get(ctx, "brain_provider")
+    fun brainProvider(ctx: Context) = brainConfig(ctx).provider
     fun clearYouTubeTokens(ctx: Context) {
         put(ctx, "youtube_access_token", ""); put(ctx, "youtube_refresh_token", "")
         put(ctx, "youtube_token_expiry", "0"); put(ctx, "youtube_channel_id", "")
@@ -128,26 +182,63 @@ object SecretStore {
  * keep working untouched when the key is unchanged.
  */
 object SmartKey {
-    data class Candidate(val provider: String, val endpoint: String, val model: String)
+    data class Candidate(val provider: String, val endpoint: String, val models: List<String>) {
+        val model: String get() = models.first()
+    }
 
+    private val all = listOf(
+        Candidate("OpenRouter", "https://openrouter.ai/api/v1",
+            listOf("deepseek/deepseek-chat", "openai/gpt-4o-mini")),
+        Candidate("Anthropic Claude", "https://api.anthropic.com/v1",
+            listOf("claude-3-5-haiku-latest", "claude-3-haiku-20240307")),
+        // Native Gemini API (not the OpenAI-compat shim): x-goog-api-key +
+        // :generateContent, with model fallbacks when one is retired/quota'd.
+        Candidate("Google Gemini", "https://generativelanguage.googleapis.com/v1beta",
+            listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")),
+        Candidate("Groq", "https://api.groq.com/openai/v1",
+            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")),
+        Candidate("xAI Grok", "https://api.x.ai/v1", listOf("grok-4.3", "grok-3-mini")),
+        Candidate("Perplexity", "https://api.perplexity.ai", listOf("sonar")),
+        Candidate("Mistral", "https://api.mistral.ai/v1",
+            listOf("mistral-large-latest", "mistral-small-latest")),
+        Candidate("DeepSeek", "https://api.deepseek.com/v1",
+            listOf("deepseek-chat", "deepseek-reasoner")),
+        Candidate("OpenAI", "https://api.openai.com/v1",
+            listOf("gpt-4o-mini", "gpt-4.1-mini")),
+        Candidate("Together", "https://api.together.xyz/v1",
+            listOf("meta-llama/Llama-3.3-70B-Instruct-Turbo")),
+    )
+
+    fun providerForEndpoint(endpoint: String, key: String = ""): String {
+        val e = endpoint.lowercase()
+        return when {
+            "generativelanguage.googleapis" in e -> "Google Gemini"
+            "anthropic" in e -> "Anthropic Claude"
+            "openrouter" in e -> "OpenRouter"
+            "groq" in e -> "Groq"
+            "api.x.ai" in e -> "xAI Grok"
+            "perplexity" in e -> "Perplexity"
+            "mistral" in e -> "Mistral"
+            "together" in e -> "Together"
+            "api.deepseek" in e -> "DeepSeek"
+            "api.openai" in e -> "OpenAI"
+            "azure" in e || "cognitiveservices" in e -> "Azure DeepSeek"
+            key.startsWith("AIza") -> "Google Gemini"
+            endpoint.isNotBlank() -> "Azure DeepSeek"
+            else -> ""
+        }
+    }
+
+    fun defaultModel(provider: String): String =
+        all.firstOrNull { it.provider == provider }?.model ?: "DeepSeek-V4-Pro"
+
+    /** Only providers matching the key format are probed (a key is never
+     *  sprayed at unrelated providers). Ambiguous sk- tries DeepSeek/OpenAI;
+     *  unprefixed keys try the unprefixed-format providers. */
     fun candidatesFor(key: String): List<Candidate> {
         val k = key.trim()
-        val all = listOf(
-            Candidate("OpenRouter", "https://openrouter.ai/api/v1", "deepseek/deepseek-chat"),
-            Candidate("Anthropic Claude", "https://api.anthropic.com/v1", "claude-3-5-haiku-latest"),
-            Candidate("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
-            Candidate("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
-            Candidate("xAI Grok", "https://api.x.ai/v1", "grok-4.3"),
-            Candidate("Perplexity", "https://api.perplexity.ai", "sonar"),
-            Candidate("Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"),
-            Candidate("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
-            Candidate("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
-            Candidate("Together", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
-        )
-        fun pick(vararg names: String): List<Candidate> {
-            val first = names.mapNotNull { n -> all.firstOrNull { it.provider == n } }
-            return first + all.filter { it !in first }
-        }
+        fun pick(vararg names: String) =
+            names.mapNotNull { n -> all.firstOrNull { it.provider == n } }
         return when {
             k.startsWith("sk-or-") -> pick("OpenRouter")
             k.startsWith("sk-ant-") -> pick("Anthropic Claude")
@@ -155,110 +246,197 @@ object SmartKey {
             k.startsWith("gsk_") -> pick("Groq")
             k.startsWith("xai-") -> pick("xAI Grok")
             k.startsWith("pplx-") -> pick("Perplexity")
+            k.startsWith("sk-proj-") -> pick("OpenAI")
             k.startsWith("sk-") -> pick("DeepSeek", "OpenAI")
-            else -> all
+            else -> pick("Mistral", "Together", "DeepSeek", "OpenAI")
         }
     }
 
-    /** Detect + prove by real call, then save encrypted. Returns Arabic result. */
+    /** Detect + prove by real call, then save. On any failure the saved
+     *  configuration is left completely untouched, and the error names
+     *  the provider, model, HTTP status and the provider's own reason. */
     suspend fun detectAndSave(ctx: Context, key: String): Result<String> {
         val k = key.trim()
         if (k.isBlank()) return Result.failure(IllegalStateException("ألصق مفتاح API أولاً."))
-        // Unchanged key with a working saved endpoint: keep it as-is.
-        if (k == SecretStore.apiKey(ctx) && SecretStore.endpoint(ctx).isNotBlank()) {
+        val saved = SecretStore.brainConfig(ctx)
+        if (k == saved.key && saved.endpoint.isNotBlank()) {
             return BrainClient.testConnection(ctx).map {
-                val p = SecretStore.brainProvider(ctx).ifBlank { "العقل الحالي" }
-                "متصل — $p • ${SecretStore.model(ctx)}"
+                "متصل — ${saved.provider.ifBlank { "العقل الحالي" }} • ${saved.model}"
+            }.recoverCatching { e ->
+                throw IllegalStateException(
+                    "مفتاحك المحفوظ (${saved.provider} • ${saved.model}) ما رد الآن: " +
+                    "${e.message} — ما مسحت شيئاً، المفتاح ونقطة الاتصال باقيان محفوظين.")
             }
         }
+        val errors = mutableListOf<String>()
         for (c in candidatesFor(k)) {
-            val ok = BrainClient.probe(c.endpoint, k, c.model)
-            if (ok) {
-                SecretStore.put(ctx, "azure_key", k)
-                SecretStore.put(ctx, "azure_endpoint", c.endpoint)
-                SecretStore.put(ctx, "azure_model", c.model)
-                SecretStore.put(ctx, "brain_provider", c.provider)
-                return Result.success("متصل — ${c.provider} • ${c.model}")
+            for (model in c.models) {
+                val r = BrainClient.probeDetailed(c.provider, c.endpoint, k, model)
+                if (r.isSuccess) {
+                    // Keep the previous working config as a recoverable backup.
+                    if (saved.key.isNotBlank() && saved.key != k) {
+                        SecretStore.put(ctx, "brain_backup_key", saved.key)
+                        SecretStore.put(ctx, "brain_backup_endpoint", saved.endpoint)
+                        SecretStore.put(ctx, "brain_backup_model", saved.model)
+                        SecretStore.put(ctx, "brain_backup_provider", saved.provider)
+                    }
+                    SecretStore.put(ctx, "azure_key", k)
+                    SecretStore.put(ctx, "azure_endpoint", c.endpoint)
+                    SecretStore.put(ctx, "azure_model", model)
+                    SecretStore.put(ctx, "brain_provider", c.provider)
+                    return Result.success("متصل — ${c.provider} • $model")
+                }
+                errors += r.exceptionOrNull()?.message.orEmpty()
+                // Auth/quota failures will not heal by switching model.
+                val msg = errors.last()
+                if ("HTTP 401" in msg || "HTTP 403" in msg) break
             }
         }
+        val kept = if (saved.key.isNotBlank())
+            " مفتاحك المحفوظ القديم (${saved.provider} • ${saved.model}) باقي كما هو وما انمسح."
+        else ""
         return Result.failure(IllegalStateException(
-            "ما تعرّفت على هذا المفتاح أو ما اشتغل عند أي مزوّد معروف. جرّب مفتاحاً آخر."))
+            "ما اشتغل هذا المفتاح. السبب بالضبط: " +
+            errors.filter { it.isNotBlank() }.distinct().joinToString(" | ") + kept))
     }
 }
 
 object BrainClient {
+
+    data class Request(val url: String, val headers: Map<String, String>, val body: String)
 
     private fun chatUrl(endpoint: String): String {
         val e = endpoint.trim().trimEnd('/')
         return if (e.endsWith("/chat/completions")) e else "$e/chat/completions"
     }
 
-    suspend fun complete(ctx: Context, system: String, user: String, maxTokens: Int = 900): Result<String> =
-        withContext(Dispatchers.IO) {
-            val endpoint = SecretStore.endpoint(ctx)
-            val key = SecretStore.apiKey(ctx)
-            if (endpoint.isBlank() || key.isBlank()) {
-                return@withContext Result.failure(IllegalStateException("مفتاح API أو نقطة الاتصال غير مدخلة بعد"))
+    /** Builds the real request per provider family (unit-tested):
+     *  Gemini native generateContent, Anthropic messages, else OpenAI-shape
+     *  (Azure DeepSeek, DeepSeek, OpenAI, OpenRouter, Groq, …). */
+    fun buildRequest(provider: String, endpoint: String, key: String, model: String,
+                     system: String, user: String, maxTokens: Int): Request {
+        val e = endpoint.trim().trimEnd('/')
+        return when {
+            provider == "Google Gemini" || "generativelanguage.googleapis" in e -> {
+                val base = e.substringBefore("/openai").trimEnd('/')
+                val root = if (base.endsWith("/v1beta")) base else "$base/v1beta"
+                Request("$root/models/$model:generateContent",
+                    mapOf("Content-Type" to "application/json", "x-goog-api-key" to key),
+                    JSONObject().apply {
+                        put("systemInstruction", JSONObject().put("parts",
+                            JSONArray().put(JSONObject().put("text", system))))
+                        put("contents", JSONArray().put(JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", user)))))
+                        put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens)
+                            .put("temperature", 0.4))
+                    }.toString())
             }
-            try {
-                val body = JSONObject().apply {
-                    put("model", SecretStore.model(ctx))
-                    put("max_tokens", maxTokens)
+            provider == "Anthropic Claude" || "anthropic" in e -> {
+                val root = if (e.endsWith("/v1")) e else "$e/v1"
+                Request("$root/messages",
+                    mapOf("Content-Type" to "application/json", "x-api-key" to key,
+                        "anthropic-version" to "2023-06-01"),
+                    JSONObject().apply {
+                        put("model", model); put("max_tokens", maxTokens)
+                        put("system", system)
+                        put("messages", JSONArray().put(JSONObject()
+                            .put("role", "user").put("content", user)))
+                    }.toString())
+            }
+            else -> Request(chatUrl(e),
+                mapOf("Content-Type" to "application/json",
+                    "Authorization" to "Bearer $key", "api-key" to key),
+                JSONObject().apply {
+                    put("model", model); put("max_tokens", maxTokens)
                     put("temperature", 0.4)
                     put("messages", JSONArray().apply {
                         put(JSONObject().put("role", "system").put("content", system))
                         put(JSONObject().put("role", "user").put("content", user))
                     })
-                }
-                val conn = (URL(chatUrl(endpoint)).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 30_000
-                    readTimeout = 90_000
+                }.toString())
+        }
+    }
+
+    /** Extracts reply text per provider family (unit-tested). */
+    fun parseReply(provider: String, endpoint: String, text: String): String {
+        val o = JSONObject(text)
+        return when {
+            provider == "Google Gemini" || "generativelanguage.googleapis" in endpoint ->
+                o.getJSONArray("candidates").getJSONObject(0)
+                    .getJSONObject("content").getJSONArray("parts")
+                    .let { parts -> (0 until parts.length())
+                        .joinToString("") { parts.getJSONObject(it).optString("text") } }
+            provider == "Anthropic Claude" || "anthropic" in endpoint ->
+                o.getJSONArray("content").let { parts -> (0 until parts.length())
+                    .joinToString("") { parts.getJSONObject(it).optString("text") } }
+            else -> o.getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").getString("content")
+        }.trim()
+    }
+
+    /** Precise Arabic failure reason (unit-tested); never echoes the key. */
+    fun errorMessage(provider: String, model: String, code: Int, body: String, key: String): String {
+        val detail = runCatching {
+            val o = JSONObject(body)
+            val err = o.optJSONObject("error")
+            (err?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: o.optString("message").takeIf { it.isNotBlank() }
+                ?: body.take(160)).replace(key, "***").trim()
+        }.getOrDefault(body.replace(key, "***").take(160).trim())
+        val why = when (code) {
+            400 -> "الطلب أو النموذج مرفوض"
+            401 -> "المفتاح غير مقبول عند المزوّد"
+            403 -> "المفتاح ممنوع أو الخدمة غير مفعّلة لهذا المفتاح"
+            404 -> "النموذج غير موجود عند المزوّد"
+            429 -> "تجاوزت حد الاستعمال/الحصة"
+            in 500..599 -> "خلل مؤقت عند المزوّد"
+            else -> "رد غير متوقع"
+        }
+        return "$provider ($model): HTTP $code — $why" +
+            if (detail.isNotBlank()) " — ${detail.take(180)}" else ""
+    }
+
+    private suspend fun call(provider: String, endpoint: String, key: String, model: String,
+                             system: String, user: String, maxTokens: Int): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val req = buildRequest(provider, endpoint, key, model, system, user, maxTokens)
+                val conn = (URL(req.url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; connectTimeout = 20_000; readTimeout = 90_000
                     doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("api-key", key)
-                    setRequestProperty("Authorization", "Bearer $key")
+                    req.headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                conn.outputStream.use { it.write(req.body.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
                 val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.readText().orEmpty()
-                if (code !in 200..299) {
-                    return@withContext Result.failure(
-                        IllegalStateException("فشل الاتصال بالعقل: HTTP $code ${text.take(180)}")
-                    )
-                }
-                val content = JSONObject(text)
-                    .getJSONArray("choices").getJSONObject(0)
-                    .getJSONObject("message").getString("content")
-                Result.success(content.trim())
+                if (code !in 200..299) return@withContext Result.failure(
+                    IllegalStateException(errorMessage(provider, model, code, text, key)))
+                val reply = parseReply(provider, endpoint, text)
+                if (reply.isBlank()) Result.failure(IllegalStateException(
+                    "$provider ($model): رد فارغ من المزوّد"))
+                else Result.success(reply)
             } catch (e: Exception) {
-                Result.failure(e)
+                Result.failure(IllegalStateException(
+                    "$provider ($model): ما وصلت للمزوّد — ${e.message ?: e.javaClass.simpleName}"))
             }
         }
 
-    /** Real one-shot probe for smart-key detection; nothing is saved here. */
+    suspend fun complete(ctx: Context, system: String, user: String, maxTokens: Int = 900): Result<String> {
+        val cfg = SecretStore.brainConfig(ctx)
+        if (cfg.endpoint.isBlank() || cfg.key.isBlank()) return Result.failure(
+            IllegalStateException("مفتاح API أو نقطة الاتصال غير مدخلة بعد"))
+        return call(cfg.provider, cfg.endpoint, cfg.key, cfg.model, system, user, maxTokens)
+    }
+
+    /** Real one-shot probe; saves nothing, reports the exact reason. */
+    suspend fun probeDetailed(provider: String, endpoint: String, key: String,
+                              model: String): Result<Unit> =
+        call(provider, endpoint, key, model, "Reply with exactly: OK", "ping", 16).map { }
+
     suspend fun probe(endpoint: String, key: String, model: String): Boolean =
-        withContext(Dispatchers.IO) {
-            try {
-                val body = JSONObject().apply {
-                    put("model", model); put("max_tokens", 8)
-                    put("messages", JSONArray().put(
-                        JSONObject().put("role", "user").put("content", "ping")))
-                }
-                val conn = (URL(chatUrl(endpoint)).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 30_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Authorization", "Bearer $key")
-                    setRequestProperty("api-key", key)
-                    setRequestProperty("anthropic-version", "2023-06-01")
-                    setRequestProperty("x-api-key", key)
-                }
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                conn.responseCode in 200..299
-            } catch (e: Exception) { false }
-        }
+        probeDetailed(SmartKey.providerForEndpoint(endpoint, key), endpoint, key, model).isSuccess
 
     suspend fun testConnection(ctx: Context): Result<String> {
         val r = complete(ctx, "Reply with exactly: OK", "ping", maxTokens = 16)

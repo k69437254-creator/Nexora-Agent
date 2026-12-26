@@ -557,3 +557,22 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - Owner steps still required (integration cannot push workflows or
   secrets): add the `NEXORA_DEBUG_KEYSTORE_BASE64` secret and upload
   the prepared `android.yml` workflow, then the build runs on push.
+
+## EREN AGENT 2.2.1 — brain key system fixed (2026-12-26)
+- 2.2.0 opened on آرام's phone; settings showed a masked key but the
+  generic smart-key failure, and he asked where his old DeepSeek key
+  went and why a Gemini key did not work.
+- Root causes: Gemini was probed through the OpenAI-compat shim with a
+  single model, Anthropic through the OpenAI shape, probe failures were
+  collapsed into one generic message, and the migrated Azure DeepSeek
+  config had no provider label so it never showed as connected.
+- Fix: native Gemini generateContent (x-goog-api-key) with model
+  fallbacks, Anthropic messages API, OpenAI-shape for the rest; only
+  format-matching providers are probed; failures name provider, model,
+  HTTP status and the provider's own reason (key redacted); legacy
+  storage aliases/plaintext migrate into canonical encrypted keys
+  filling gaps only; a failed new key never overwrites the saved one
+  (field restores it, status says it is preserved), and a successful
+  replacement keeps the previous config as an encrypted backup.
+- versionCode 11, versionName 2.2.1. New BrainTest unit tests cover
+  every key format, migration, request/reply shapes and error text.

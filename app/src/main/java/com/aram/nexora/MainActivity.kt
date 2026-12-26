@@ -1367,17 +1367,30 @@ fun SettingsScreen() {
             )
             Spacer(Modifier.height(8.dp))
             OrveaField("مفتاح API", apiKey, password = true) { apiKey = it }
-            val detected = SecretStore.brainProvider(ctx)
-            if (detected.isNotBlank() && SecretStore.brainReady(ctx)) {
-                Text("متصل — $detected • ${SecretStore.model(ctx)}",
-                    color = Green, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            // Saved brain (incl. migrated Azure DeepSeek) shows connected
+            // immediately, without re-entering anything.
+            var brainLabel by remember {
+                mutableStateOf(SecretStore.brainConfig(ctx).let {
+                    if (it.key.isNotBlank() && it.endpoint.isNotBlank())
+                        "متصل — ${it.provider} • ${it.model}" else ""
+                })
+            }
+            if (brainLabel.isNotBlank()) {
+                Text(brainLabel, color = Green, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(10.dp))
             GoldButton("حفظ واتصال") {
                 status = "جارٍ اكتشاف المفتاح والاتصال…"
                 scope.launch {
-                    status = SmartKey.detectAndSave(ctx, apiKey)
-                        .getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
+                    val r = SmartKey.detectAndSave(ctx, apiKey)
+                    status = r.getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
+                    // Refresh from what is actually saved; on failure the
+                    // field returns to the preserved saved key.
+                    val cfg = SecretStore.brainConfig(ctx)
+                    apiKey = cfg.key
+                    brainLabel = if (cfg.key.isNotBlank() && cfg.endpoint.isNotBlank())
+                        "متصل — ${cfg.provider} • ${cfg.model}" else ""
                 }
             }
         }
