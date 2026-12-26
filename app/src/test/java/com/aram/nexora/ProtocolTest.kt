@@ -124,9 +124,9 @@ class ProtocolTest {
         val job = launch { try { exec.execute(contract) } catch (e: ConversationStopped) {} }
         while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
         kotlinx.coroutines.delay(500)
-        guidance.emit(Guidance("اسأله عن المباراة"))
+        guidance.tryEmit(Guidance("اسأله عن المباراة"))
         while (client.sent.size < 2) kotlinx.coroutines.delay(10)
-        guidance.emit(Guidance("", "content://photo/1", "photo.jpg"))
+        guidance.tryEmit(Guidance("", "content://photo/1", "photo.jpg"))
         while (client.photos.isEmpty()) kotlinx.coroutines.delay(10)
         client.arrive("1", "تمام")
         while (client.sent.size < 3) kotlinx.coroutines.delay(10)
