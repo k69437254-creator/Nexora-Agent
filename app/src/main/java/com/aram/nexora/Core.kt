@@ -576,7 +576,8 @@ object TelegramBotLimits {
     const val NO_PERSONAL =
         "البوت ما يشوف محادثات حسابك الشخصي، يراسل باسمه فقط من راسله أو أضافه لمجموعة."
     const val MTPROTO_NOTE =
-        "بروكسي MTProto يخص الحساب الشخصي فقط ولا ينطبق على البوت؛ البوت يستعمل SOCKS5 أو خادم الويب إن ضبطتهما."
+        "البوت يتصل عبر TDLib نفسه وبروكسيك المحفوظ، فبروكسي MTProto يشتغل وياه " +
+            "وما يحتاج api.telegram.org المحظور."
     fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean {
         if (stopped || text.isBlank()) return false
         if (chatType == "private") return true
@@ -609,7 +610,13 @@ object RequirementGate {
         when (connector) {
             ConnectorId.INSTAGRAM -> if (!setup.instagramLinked) missing.add(Requirement.INSTAGRAM_LINK)
             ConnectorId.TELEGRAM -> when (setup.telegramMode) {
-                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                TelegramMode.BOT -> {
+                    // Bot logs in via TDLib through the saved proxy:
+                    // token + api_id/api_hash (TDLib condition) + proxy.
+                    if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+                }
                 TelegramMode.PERSONAL -> {
                     if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
                     if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
@@ -634,7 +641,11 @@ object RequirementGate {
         if (!setup.brainReady && contract.message.isNullOrBlank()) missing.add(Requirement.BRAIN_KEY)
         if (contract.connector == ConnectorId.TELEGRAM) {
             when (setup.telegramMode) {
-                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                TelegramMode.BOT -> {
+                    if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+                }
                 TelegramMode.PERSONAL -> {
                     if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
                     if (!setup.proxyConfigured) missing.add(Requirement.PROXY)

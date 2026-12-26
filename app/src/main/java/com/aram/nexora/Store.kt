@@ -187,6 +187,13 @@ object SecretStore {
  * keep working untouched when the key is unchanged.
  */
 object SmartKey {
+    /** آرام's own Azure DeepSeek endpoint (he supplied it 2026-12-27):
+     *  the brain card's endpoint field is prefilled with it, editable,
+     *  so he pastes only his key and DeepSeek-V4-Pro connects as in the
+     *  first working version. Not a secret; the key stays encrypted. */
+    const val DEFAULT_AZURE_ENDPOINT =
+        "https://admin-28563421423-resource.services.ai.azure.com/openai/v1/chat/completions"
+
     data class Candidate(val provider: String, val endpoint: String, val models: List<String>) {
         val model: String get() = models.first()
     }
@@ -270,11 +277,11 @@ object SmartKey {
      *  key, which only works at his own endpoint, exactly as in the first
      *  app version. Known public provider endpoints are excluded: an
      *  unknown key is never sprayed at them. Pure, unit-tested. */
-    fun ownEndpoints(savedEndpoint: String, backupEndpoint: String): List<String> {
+    fun ownEndpoints(vararg endpoints: String): List<String> {
         val known = listOf("generativelanguage.googleapis", "anthropic", "openrouter",
             "groq", "api.x.ai", "perplexity", "mistral", "together",
             "api.deepseek", "api.openai")
-        return listOf(savedEndpoint, backupEndpoint)
+        return endpoints.toList()
             .map { it.trim() }.filter { it.isNotBlank() }
             .filter { e -> known.none { it in e.lowercase() } }
             .distinct()
@@ -283,11 +290,24 @@ object SmartKey {
     /** Detect + prove by real call, then save. On any failure the saved
      *  configuration is left completely untouched, and the error names
      *  the provider, model, HTTP status and the provider's own reason. */
-    suspend fun detectAndSave(ctx: Context, key: String): Result<String> {
+    /** Hard ceiling: detection always ends with a result or a precise
+     *  reason — never an endless «جارٍ الاكتشاف…». */
+    suspend fun detectAndSave(ctx: Context, key: String,
+                              endpointOverride: String = ""): Result<String> =
+        kotlinx.coroutines.withTimeoutOrNull(75_000) {
+            detectInner(ctx, key, endpointOverride)
+        } ?: Result.failure(IllegalStateException(
+            "انتهت مهلة اكتشاف المفتاح (٧٥ ثانية) دون رد من المزوّد. " +
+                "تحقق من الاتصال وحاول مرة ثانية؛ مفتاحك المحفوظ ما انمسح."))
+
+    private suspend fun detectInner(ctx: Context, key: String,
+                                    endpointOverride: String): Result<String> {
         val k = key.trim()
         if (k.isBlank()) return Result.failure(IllegalStateException("ألصق مفتاح API أولاً."))
         val saved = SecretStore.brainConfig(ctx)
-        if (k == saved.key && saved.endpoint.isNotBlank()) {
+        val overrideOwn = ownEndpoints(endpointOverride).firstOrNull()
+        if (k == saved.key && saved.endpoint.isNotBlank() &&
+            (overrideOwn == null || overrideOwn == saved.endpoint || isGeminiKey(k))) {
             return BrainClient.testConnection(ctx).map {
                 "متصل — ${saved.provider.ifBlank { "العقل الحالي" }} • ${saved.model}"
             }.recoverCatching { e ->
@@ -316,7 +336,8 @@ object SmartKey {
         val candidates = candidatesFor(k)
         // His own endpoint(s): saved Azure DeepSeek endpoint and/or the
         // pre-switch backup. An unrecognised key is tried ONLY there.
-        val own = ownEndpoints(saved.endpoint, SecretStore.get(ctx, "brain_backup_endpoint"))
+        val own = ownEndpoints(endpointOverride, saved.endpoint,
+            SecretStore.get(ctx, "brain_backup_endpoint"), DEFAULT_AZURE_ENDPOINT)
         suspend fun tryOwn(): Result<String>? {
             var err = ""
             for (ep in own) {
@@ -378,7 +399,8 @@ object SmartKey {
         }
         // Format-matched providers rejected it, but it may still be his
         // Azure key: one last try at his own saved endpoint only.
-        if (own.isNotEmpty()) tryOwn()?.let { if (it.isSuccess) return it }
+        if (own.isNotEmpty() && k.startsWith("sk-"))
+            tryOwn()?.let { if (it.isSuccess) return it }
         return Result.failure(IllegalStateException(
             lastError.ifBlank { "ما اشتغل هذا المفتاح." } + kept))
     }
@@ -475,12 +497,13 @@ object BrainClient {
     }
 
     private suspend fun call(provider: String, endpoint: String, key: String, model: String,
-                             system: String, user: String, maxTokens: Int): Result<String> =
+                             system: String, user: String, maxTokens: Int,
+                             connectMs: Int = 15_000, readMs: Int = 60_000): Result<String> =
         withContext(Dispatchers.IO) {
             try {
                 val req = buildRequest(provider, endpoint, key, model, system, user, maxTokens)
                 val conn = (URL(req.url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; connectTimeout = 20_000; readTimeout = 90_000
+                    requestMethod = "POST"; connectTimeout = connectMs; readTimeout = readMs
                     doOutput = true
                     req.headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
@@ -540,7 +563,7 @@ object BrainClient {
             try {
                 val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
                     .openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"; connectTimeout = 20_000; readTimeout = 30_000
+                    requestMethod = "GET"; connectTimeout = 10_000; readTimeout = 15_000
                     setRequestProperty("x-goog-api-key", key)
                 }
                 val code = conn.responseCode
@@ -585,7 +608,8 @@ object BrainClient {
     /** Real one-shot probe; saves nothing, reports the exact reason. */
     suspend fun probeDetailed(provider: String, endpoint: String, key: String,
                               model: String): Result<Unit> =
-        call(provider, endpoint, key, model, "Reply with exactly: OK", "ping", 16).map { }
+        call(provider, endpoint, key, model, "Reply with exactly: OK", "ping", 16,
+            connectMs = 10_000, readMs = 20_000).map { }
 
     suspend fun probe(endpoint: String, key: String, model: String): Boolean =
         probeDetailed(SmartKey.providerForEndpoint(endpoint, key), endpoint, key, model).isSuccess

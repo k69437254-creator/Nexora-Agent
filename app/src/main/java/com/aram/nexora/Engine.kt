@@ -32,15 +32,17 @@ object AgentEngine {
     private var job: Job? = null
     private var liveJob: Job? = null
     private var telegram: TelegramProtocolClient? = null
-    private var telegramBot: TelegramBotClient? = null
+    private var telegramBot: TelegramProtocolClient? = null
     private var whatsapp: WhatsAppProtocolClient? = null
     private var instagram: InstagramProtocolClient? = null
     private val botRepliedTo = HashSet<String>()
 
     fun clientFor(ctx: Context, connector: ConnectorId): ChatProtocolClient? = when (connector) {
         ConnectorId.TELEGRAM -> when (SecretStore.telegramMode(ctx)) {
-            TelegramMode.BOT -> telegramBot ?: TelegramBotClient(ctx.applicationContext)
-                .also { telegramBot = it; watchLogin(ctx, it) }
+            // Bot via TDLib + saved MTProto proxy, never api.telegram.org.
+            TelegramMode.BOT -> telegramBot
+                ?: TelegramProtocolClient(ctx.applicationContext, botMode = true)
+                    .also { telegramBot = it; watchLogin(ctx, it) }
             TelegramMode.PERSONAL -> telegram ?: TelegramProtocolClient(ctx.applicationContext)
                 .also { telegram = it; watchLogin(ctx, it) }
         }
@@ -111,7 +113,8 @@ object AgentEngine {
                                 "${event.message.senderName.ifBlank { "رسالة" }}: " +
                                     event.message.text.take(90))
                         }
-                        if (client is TelegramBotClient) {
+                        if (client is TelegramProtocolClient &&
+                            SecretStore.telegramMode(ctx) == TelegramMode.BOT) {
                             onBotMessage(ctx, client, event.message)
                         }
                     }
@@ -135,9 +138,9 @@ object AgentEngine {
 
     /** Bot conversations are conducted live: private chats answered,
      *  groups only when the bot is mentioned, «توقف» stops replies. */
-    private fun onBotMessage(ctx: Context, bot: TelegramBotClient, msg: ProtoMessage) {
+    private fun onBotMessage(ctx: Context, bot: TelegramProtocolClient, msg: ProtoMessage) {
         if (msg.outgoing) return
-        val username = bot.identity?.username.orEmpty()
+        val username = bot.botUsername
         if (!TelegramBotLimits.shouldAutoReply(
                 bot.chatType(msg.chatId), msg.text, username, AppState.stopLatched.value)) return
         val key = msg.chatId + ":" + msg.id

@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 
 enum class LoginStage {
     NOT_STARTED, NEEDS_SETUP, WAIT_PHONE, WAIT_CODE, WAIT_PASSWORD,
-    WAIT_PAIRING, READY, FAILED, DEFERRED,
+    WAIT_PAIRING, CONNECTING, READY, FAILED, DEFERRED,
 }
 
 data class LoginState(

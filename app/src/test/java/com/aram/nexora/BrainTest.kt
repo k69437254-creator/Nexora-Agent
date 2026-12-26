@@ -144,4 +144,18 @@ class BrainTest {
         assertTrue(SmartKey.ownEndpoints("", "").isEmpty())
         assertEquals(listOf(azure), SmartKey.ownEndpoints(azure, azure))
     }
+
+    @Test fun aramAzureEndpointRequestExact() {
+        // آرام supplied his endpoint 2026-12-27; it is the brain card's
+        // prefilled default and the request must hit it exactly with
+        // DeepSeek-V4-Pro, as in the first working version.
+        val ep = SmartKey.DEFAULT_AZURE_ENDPOINT
+        assertEquals("Azure DeepSeek", SmartKey.providerForEndpoint(ep, "unprefixed"))
+        assertEquals(listOf(ep), SmartKey.ownEndpoints(ep, "", ep))
+        val req = BrainClient.buildRequest("Azure DeepSeek", ep, "k",
+            "DeepSeek-V4-Pro", "sys", "ping", 16)
+        assertEquals(ep, req.url)
+        assertEquals("k", req.headers["api-key"])
+        assertTrue(req.body.contains("DeepSeek-V4-Pro"))
+    }
 }

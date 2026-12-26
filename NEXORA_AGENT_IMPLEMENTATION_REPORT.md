@@ -638,3 +638,21 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   as the first app version connected.
 - New unit tests: ListModels ranking, backup restore, own-endpoint
   selection. No function removed, no secrets in code/report/chat.
+
+## EREN AGENT 2.2.4 — DeepSeek endpoint field, bot via TDLib proxy (2026-12-27)
+- Live on 2.2.3: Gemini connected (gemini-3.6-flash from ListModels),
+  status duplicated in the brain card; Azure endpoint had been lost in
+  updates; bot token timed out on api.telegram.org (blocked in Iraq,
+  MTProto proxy cannot carry Bot API HTTPS).
+- Brain card: optional DeepSeek endpoint field, prefilled with آرام's
+  own Azure endpoint (he supplied it; editable), saved encrypted with
+  the key on a proven connection. Unknown/sk- keys probe his own
+  endpoint; Gemini keys never sprayed there and his working Gemini
+  connection/model are untouched. One status line only. Detection has
+  a hard 75s ceiling with precise timeouts — never hangs.
+- Bot: logs in via TDLib checkAuthenticationBotToken through his saved
+  proxy (MTProto works), separate tdlib-bot database, identity/chats/
+  replies over MTProto; never api.telegram.org. Honest condition:
+  TDLib itself requires api_id/api_hash once (fields now in the bot
+  card too); without them it says so precisely instead of timing out.
+- Tests: exact Azure endpoint request, bot gate (token+api+proxy).

@@ -23,7 +23,10 @@ import java.io.File
  * over the protocol. Iraq block: his saved proxy (SOCKS5 / MTProto /
  * HTTP web) is added to TDLib and ping-verified before Connected.
  */
-class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
+class TelegramProtocolClient(
+    private val ctx: Context,
+    private val botMode: Boolean = false,
+) : ChatProtocolClient {
     override val connector = ConnectorId.TELEGRAM
     private val bus = ProtoEventBus()
     override val events: Flow<ProtoEvent> = bus.events
@@ -33,6 +36,10 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
     @Volatile private var state = LoginState()
     private val userNames = HashMap<Long, String>()
     private val userHandles = HashMap<Long, String>()
+    private val chatTypes = HashMap<String, String>()
+    @Volatile var botUsername: String = ""
+        private set
+    fun chatType(chatId: String): String = chatTypes[chatId] ?: "private"
 
     override fun loginState(): LoginState = state
 
@@ -45,9 +52,22 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
         if (client != null) return@withContext state
         val apiId = SecretStore.telegramApiId(ctx)
         val apiHash = SecretStore.telegramApiHash(ctx)
-        if (apiId <= 0 || apiHash.isBlank()) {
+        if (botMode && SecretStore.botToken(ctx).isBlank()) {
             setState(LoginState(LoginStage.NEEDS_SETUP,
-                "أدخل بيانات تيليغرام (api_id و api_hash) مرة واحدة من الإعدادات."))
+                "ألصق توكن البوت مرة واحدة من الإعدادات."))
+            return@withContext state
+        }
+        if (apiId <= 0 || apiHash.isBlank()) {
+            // TDLib itself requires api_id/api_hash for BOTH personal and
+            // bot login (checkAuthenticationBotToken); without them the
+            // bot cannot use the MTProto proxy and api.telegram.org is
+            // blocked in Iraq — say so precisely instead of timing out.
+            setState(LoginState(LoginStage.NEEDS_SETUP,
+                if (botMode)
+                    "البوت يتصل عبر TDLib وبروكسيك المحفوظ، وTDLib يشترط " +
+                        "api_id وapi_hash مرة واحدة من my.telegram.org. أدخلهما ببطاقة تيليغرام."
+                else
+                    "أدخل بيانات تيليغرام (api_id و api_hash) مرة واحدة من الإعدادات."))
             return@withContext state
         }
         if (!SecretStore.proxyConfigured(ctx)) {
@@ -90,7 +110,8 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
         val c = client ?: return
         when (auth) {
             is AuthorizationStateWaitTdlibParameters -> {
-                val dir = File(ctx.filesDir, "tdlib").apply { mkdirs() }
+                val dir = File(ctx.filesDir, if (botMode) "tdlib-bot" else "tdlib")
+                    .apply { mkdirs() }
                 val r = c.setTdlibParameters(
                     useTestDc = false,
                     databaseDirectory = File(dir, "db").absolutePath,
@@ -105,7 +126,7 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                     systemLanguageCode = "ar",
                     deviceModel = "EREN AGENT",
                     systemVersion = android.os.Build.VERSION.RELEASE ?: "",
-                    applicationVersion = "2.1.0",
+                    applicationVersion = "2.2.4",
                 )
                 if (r is TdlResult.Failure) {
                     setState(LoginState(LoginStage.FAILED, "رفض تيليغرام بيانات الاتصال: ${r.message}"))
@@ -113,8 +134,21 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                     applyProxy(c)
                 }
             }
-            is AuthorizationStateWaitPhoneNumber ->
-                setState(LoginState(LoginStage.WAIT_PHONE, "أدخل رقم هاتفك مع رمز الدولة."))
+            is AuthorizationStateWaitPhoneNumber -> {
+                if (botMode) {
+                    // Bot login over MTProto through his saved proxy —
+                    // never api.telegram.org (blocked in Iraq).
+                    val r = c.checkAuthenticationBotToken(SecretStore.botToken(ctx))
+                    if (r is TdlResult.Failure) {
+                        setState(LoginState(LoginStage.FAILED,
+                            "رفض تيليغرام توكن البوت أو تعذر الوصول عبر البروكسي: ${r.message}"))
+                    } else {
+                        setState(LoginState(LoginStage.CONNECTING, "جارٍ تسجيل دخول البوت عبر البروكسي…"))
+                    }
+                } else {
+                    setState(LoginState(LoginStage.WAIT_PHONE, "أدخل رقم هاتفك مع رمز الدولة."))
+                }
+            }
             is AuthorizationStateWaitCode ->
                 setState(LoginState(LoginStage.WAIT_CODE, "أدخل رمز التحقق الذي وصلك."))
             is AuthorizationStateWaitPassword ->
@@ -123,7 +157,16 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                 val me = (c.getMe() as? TdlResult.Success)?.result as? User
                 val name = listOfNotNull(me?.firstName, me?.lastName)
                     .joinToString(" ").trim()
-                setState(LoginState(LoginStage.READY, "متصل بحسابك داخل EREN AGENT", name))
+                if (botMode) {
+                    botUsername = me?.usernames?.activeUsernames?.firstOrNull().orEmpty()
+                    val label = if (botUsername.isBlank()) name else "$name (@$botUsername)"
+                    SecretStore.put(ctx, "telegram_bot_name", name)
+                    SecretStore.put(ctx, "telegram_bot_username", botUsername)
+                    AppState.botIdentity.value = label
+                    setState(LoginState(LoginStage.READY, "البوت متصل عبر البروكسي: $label", label))
+                } else {
+                    setState(LoginState(LoginStage.READY, "متصل بحسابك داخل EREN AGENT", name))
+                }
             }
             is AuthorizationStateLoggingOut, is AuthorizationStateClosing,
             is AuthorizationStateClosed ->
@@ -238,6 +281,12 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                     userHandles[u.id] = username
                 }
             }
+        }
+        chatTypes[id.toString()] = when (type) {
+            is ChatTypePrivate -> "private"
+            is ChatTypeSupergroup -> if (type.isChannel) "channel" else "supergroup"
+            is ChatTypeBasicGroup -> "group"
+            else -> "private"
         }
         return ProtoChat(
             id = id.toString(),

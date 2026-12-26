@@ -1410,33 +1410,35 @@ fun SettingsScreen() {
             )
             Spacer(Modifier.height(8.dp))
             OrveaField("مفتاح API", apiKey, password = true) { apiKey = it }
-            // Saved brain (incl. migrated Azure DeepSeek) shows connected
-            // immediately, without re-entering anything.
-            var brainLabel by remember {
+            // Optional endpoint, prefilled with آرام's Azure DeepSeek
+            // endpoint (editable): paste key only and it connects as in
+            // the first working version. Gemini keys ignore it.
+            var brainEndpoint by remember {
+                mutableStateOf(
+                    SmartKey.ownEndpoints(SecretStore.endpoint(ctx)).firstOrNull()
+                        ?: SmartKey.DEFAULT_AZURE_ENDPOINT)
+            }
+            OrveaField("نقطة اتصال DeepSeek (اختيارية)", brainEndpoint) {
+                brainEndpoint = it
+            }
+            // ONE status line inside the brain card (no duplicate):
+            // saved connection first, then the verification result here.
+            var brainStatus by remember {
                 mutableStateOf(SecretStore.brainConfig(ctx).let {
                     if (it.key.isNotBlank() && it.endpoint.isNotBlank())
                         "متصل — ${it.provider} • ${it.model}" else ""
                 })
             }
-            if (brainLabel.isNotBlank()) {
-                Text(brainLabel, color = Green, fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold)
-            }
-            // Verification result lives HERE, inside the brain card
-            // under the key field/button — never at the list bottom.
-            var brainStatus by remember { mutableStateOf("") }
             Spacer(Modifier.height(10.dp))
             GoldButton("حفظ واتصال") {
                 brainStatus = "جارٍ اكتشاف المفتاح والاتصال…"
                 scope.launch {
-                    val r = SmartKey.detectAndSave(ctx, apiKey)
+                    val r = SmartKey.detectAndSave(ctx, apiKey, brainEndpoint)
                     brainStatus = r.getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
                     // Refresh from what is actually saved; on failure the
                     // field returns to the preserved saved key.
                     val cfg = SecretStore.brainConfig(ctx)
-                    apiKey = cfg.key
-                    brainLabel = if (cfg.key.isNotBlank() && cfg.endpoint.isNotBlank())
-                        "متصل — ${cfg.provider} • ${cfg.model}" else ""
+                    if (r.isSuccess) apiKey = cfg.key
                 }
             }
             if (brainStatus.isNotBlank()) {
@@ -1524,6 +1526,14 @@ fun SettingsScreen() {
                     lineHeight = 18.sp)
                 Text(TelegramBotLimits.MTPROTO_NOTE, color = Muted, fontSize = 12.sp,
                     lineHeight = 18.sp)
+                Spacer(Modifier.height(8.dp))
+                OrveaField("api_id", tgApiId) { tgApiId = it.filter { c -> c.isDigit() } }
+                OrveaField("api_hash", tgApiHash, password = true) { tgApiHash = it }
+                Text(
+                    "البوت يتصل عبر TDLib وبروكسيك المحفوظ (MTProto يشتغل هنا)، " +
+                        "وTDLib يشترط api_id وapi_hash مرة واحدة من my.telegram.org.",
+                    color = Muted, fontSize = 12.sp, lineHeight = 18.sp,
+                )
                 Spacer(Modifier.height(10.dp))
                 GoldButton("حفظ واتصال البوت") {
                     saveAll(); telegramStatus = "جارٍ التحقق من البوت…"
