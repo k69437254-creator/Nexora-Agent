@@ -105,17 +105,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Bg = Color(0xFF0D0A08)
-private val Bg2 = Color(0xFF17110C)
-private val Panel = Color(0xFF1B140F)
-private val Panel2 = Color(0xFF261B13)
-private val Line = Color(0xFF3D2C1E)
-private val Gold = Color(0xFFB08D57)
-private val GoldBright = Color(0xFFE0B87A)
-private val Ivory = Color(0xFFF2E9DA)
-private val Muted = Color(0xFFB3A58F)
+private val Bg = Color(0xFF050506)
+private val Bg2 = Color(0xFF0B0B0E)
+private val Panel = Color(0xFF121216)
+private val Panel2 = Color(0xFF1C1A20)
+private val Line = Color(0xFF4A3A28)
+private val Gold = Color(0xFFC6A15B)
+private val GoldBright = Color(0xFFF0D49A)
+private val Ivory = Color(0xFFF7F1E3)
+private val Muted = Color(0xFFC9BBA3)
 private val Green = Color(0xFF3ECF8E)
-private val Red = Color(0xFFC0392B)
+private val Red = Color(0xFFE11D2E)
+private val Crimson = Color(0xFF8F0F1D)
+private val Blood = Color(0xFF5C0812)
 
 private fun connectorColor(id: ConnectorId): Color = when (id) {
     ConnectorId.TELEGRAM -> Color(0xFF2AABEE)
@@ -252,58 +254,100 @@ fun OrveaMark(size: Int = 44) {
     )
 }
 
+
+/** Wings of Freedom emblem, drawn in-app with original geometry. */
+@Composable
+fun WingsEmblem(size: Int = 30) {
+    Canvas(Modifier.size(size.dp)) {
+        val w = this.size.width; val h = this.size.height
+        fun wing(sign: Float, color: Color) {
+            for (i in 0..3) {
+                val y = h * (0.30f + i * 0.15f)
+                val len = w * (0.46f - i * 0.055f)
+                val path = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w / 2f, y)
+                    quadraticBezierTo(w / 2f + sign * len * 0.55f, y - h * 0.16f,
+                        w / 2f + sign * len, y - h * 0.05f)
+                    quadraticBezierTo(w / 2f + sign * len * 0.5f, y + h * 0.06f,
+                        w / 2f, y + h * 0.07f)
+                    close()
+                }
+                drawPath(path, color.copy(alpha = 0.95f - i * 0.13f))
+            }
+        }
+        wing(-1f, GoldBright); wing(1f, Color(0xFFD8DDE6))
+        drawCircle(Crimson, radius = w * 0.075f, center = center)
+        drawCircle(Gold, radius = w * 0.075f, center = center, style = Stroke(w * 0.03f))
+    }
+}
+
 /** Attack-on-Titan-inspired atmosphere: stone walls, fog and embers.
  *  Original drawing only — no protected anime assets. */
 @Composable
 fun TitanAtmosphere() {
     Canvas(Modifier.fillMaxSize()) {
         val w = size.width; val h = size.height
+        // Battle clouds / smoke drifting across the top.
+        val cloudRnd = kotlin.random.Random(77)
+        repeat(16) {
+            val cx = cloudRnd.nextFloat() * w
+            val cy = h * cloudRnd.nextFloat() * 0.30f
+            val r = w * (0.10f + cloudRnd.nextFloat() * 0.16f)
+            drawCircle(Color(0xFF2A2A30).copy(alpha = 0.16f), r, Offset(cx, cy))
+            drawCircle(Blood.copy(alpha = 0.10f), r * 0.6f, Offset(cx + r * 0.3f, cy + r * 0.2f))
+        }
+        // Hanging chains from the top corners.
+        for (side in listOf(0.06f, 0.94f)) {
+            var y = -10f
+            while (y < h * 0.34f) {
+                drawCircle(Color(0xFF6E6250).copy(alpha = 0.55f), w * 0.012f,
+                    Offset(w * side, y), style = Stroke(w * 0.004f))
+                y += w * 0.026f
+            }
+        }
         // Fog bands low over the wall.
         for (i in 0..4) {
             drawRect(
                 brush = Brush.horizontalGradient(
-                    listOf(Color.Transparent, Color(0xFF8A7A63).copy(alpha = 0.05f + i * 0.012f),
+                    listOf(Color.Transparent, Color(0xFF9A8B74).copy(alpha = 0.06f + i * 0.014f),
                         Color.Transparent)),
-                topLeft = Offset(0f, h * (0.62f + i * 0.07f)),
+                topLeft = Offset(0f, h * (0.60f + i * 0.07f)),
                 size = androidx.compose.ui.geometry.Size(w, h * 0.09f),
             )
         }
-        // Wall silhouette at the bottom: stone blocks.
-        val wallTop = h * 0.90f
-        drawRect(Color(0xFF120D09), Offset(0f, wallTop),
+        // The Wall silhouette: dark stone blocks with a crimson rim light.
+        val wallTop = h * 0.905f
+        drawRect(Color(0xFF08080A), Offset(0f, wallTop),
             androidx.compose.ui.geometry.Size(w, h - wallTop))
+        drawLine(Red.copy(alpha = 0.65f), Offset(0f, wallTop), Offset(w, wallTop), 2.5f)
+        drawLine(Gold.copy(alpha = 0.35f), Offset(0f, wallTop + 4f), Offset(w, wallTop + 4f), 1.2f)
         val blockW = w / 7f; val blockH = (h - wallTop) / 3f
-        for (row in 0..2) {
-            for (col in 0..7) {
-                val x = col * blockW + if (row % 2 == 0) 0f else -blockW / 2f
-                drawRect(
-                    Color(0xFF2A1E14).copy(alpha = 0.55f),
-                    Offset(x + 2f, wallTop + row * blockH + 2f),
-                    androidx.compose.ui.geometry.Size(blockW - 4f, blockH - 4f),
-                )
-            }
+        for (row in 0..2) for (col in 0..7) {
+            val x = col * blockW + if (row % 2 == 0) 0f else -blockW / 2f
+            drawRect(Color(0xFF1E1E24).copy(alpha = 0.8f),
+                Offset(x + 2f, wallTop + row * blockH + 2f),
+                androidx.compose.ui.geometry.Size(blockW - 4f, blockH - 4f))
         }
-        // Rising embers, deterministic positions.
+        // Rising sparks and embers.
         val rnd = kotlin.random.Random(104)
-        repeat(46) {
-            val x = rnd.nextFloat() * w
-            val y = rnd.nextFloat() * h
-            val r = 1f + rnd.nextFloat() * 2.4f
+        repeat(70) {
+            val x = rnd.nextFloat() * w; val y = rnd.nextFloat() * h
+            val r = 0.8f + rnd.nextFloat() * 2.6f
             drawCircle(
-                if (it % 5 == 0) Color(0xFFC0392B).copy(alpha = 0.5f)
-                else GoldBright.copy(alpha = 0.28f + rnd.nextFloat() * 0.3f),
-                radius = r, center = Offset(x, y),
-            )
+                if (it % 4 == 0) Red.copy(alpha = 0.55f)
+                else GoldBright.copy(alpha = 0.30f + rnd.nextFloat() * 0.35f),
+                radius = r, center = Offset(x, y))
         }
-        // Blood-dark vignette from the top.
-        drawRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFF2B0E0A).copy(alpha = 0.55f), Color.Transparent)),
-            size = androidx.compose.ui.geometry.Size(w, h * 0.34f),
-        )
+        // Blood-dark vignette.
+        drawRect(brush = Brush.verticalGradient(
+            listOf(Blood.copy(alpha = 0.45f), Color.Transparent)),
+            size = androidx.compose.ui.geometry.Size(w, h * 0.36f))
+        drawRect(brush = Brush.verticalGradient(
+            listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))),
+            topLeft = Offset(0f, h * 0.72f),
+            size = androidx.compose.ui.geometry.Size(w, h * 0.28f))
     }
 }
-
 @Composable
 fun OrveaApp() {
     var nav by remember { mutableStateOf(NavState()) }
@@ -322,8 +366,9 @@ fun OrveaApp() {
 
     Box(
         Modifier.fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF1E130C), Bg2, Bg)))
+            .background(Brush.verticalGradient(listOf(Color(0xFF16060A), Bg2, Bg)))
     ) {
+        ErenBackground()
         TitanAtmosphere()
     Column(Modifier.fillMaxSize()) {
         Header(
@@ -373,8 +418,10 @@ fun OrveaApp() {
 fun Header(screen: AppScreen, labels: List<String>, proxyUsing: Boolean, onSettings: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OrveaMark(46)
-            Spacer(Modifier.width(12.dp))
+            OrveaMark(50)
+            Spacer(Modifier.width(8.dp))
+            WingsEmblem(38)
+            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     AppIdentity.NAME, color = Ivory, fontSize = 20.sp,
@@ -431,8 +478,8 @@ fun StatusPill(text: String, color: Color) {
 fun BottomBar(screen: AppScreen, onNavigate: (AppScreen) -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-            .clip(RoundedCornerShape(28.dp)).background(Panel)
-            .border(1.dp, Line, RoundedCornerShape(28.dp))
+            .clip(RoundedCornerShape(30.dp)).background(Brush.verticalGradient(listOf(Color(0xFF211C22).copy(alpha=0.95f), Color(0xFF0C0A0F).copy(alpha=0.97f))))
+            .border(1.2.dp, Brush.horizontalGradient(listOf(Crimson, Gold, Crimson)), RoundedCornerShape(30.dp))
             .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
@@ -447,11 +494,11 @@ fun BottomBar(screen: AppScreen, onNavigate: (AppScreen) -> Unit) {
 fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, onClick: () -> Unit) {
     Column(
         Modifier.clip(RoundedCornerShape(20.dp))
-            .background(if (active) Panel2 else Color.Transparent)
+            .background(if (active) Brush.horizontalGradient(listOf(Crimson, Color(0xFF7A5A1E))) else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent)))
             .clickable { onClick() }.padding(horizontal = 16.dp, vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, contentDescription = label, tint = if (active) Gold else Muted,
+        Icon(icon, contentDescription = label, tint = if (active) GoldBright else Muted,
             modifier = Modifier.size(21.dp))
         Text(label, color = if (active) Ivory else Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     }
@@ -459,24 +506,36 @@ fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector
 
 @Composable
 fun PanelCard(content: @Composable () -> Unit) {
-    Column(
+    Box(
         Modifier.fillMaxWidth().animateContentSize(tween(300))
-            .clip(RoundedCornerShape(24.dp))
-            .background(Brush.verticalGradient(listOf(Panel2, Panel)))
-            .border(1.dp, Gold.copy(alpha = 0.22f), RoundedCornerShape(24.dp))
-            .padding(20.dp)
-    ) { content() }
+            .clip(RoundedCornerShape(26.dp))
+            .background(Brush.verticalGradient(listOf(
+                Color(0xFF232028).copy(alpha = 0.92f),
+                Color(0xFF100E13).copy(alpha = 0.94f))))
+            .border(1.2.dp, Brush.linearGradient(
+                listOf(Gold.copy(alpha = 0.75f), Crimson.copy(alpha = 0.8f),
+                    Gold.copy(alpha = 0.25f))), RoundedCornerShape(26.dp))
+    ) {
+        Box(Modifier.fillMaxWidth().height(3.dp)
+            .background(Brush.horizontalGradient(
+                listOf(Color.Transparent, Red, GoldBright, Color.Transparent))))
+        Column(Modifier.padding(20.dp)) { content() }
+    }
 }
-
 @Composable
 fun GoldButton(text: String, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        colors = ButtonDefaults.buttonColors(containerColor = Gold),
-        shape = RoundedCornerShape(16.dp),
-    ) { Text(text, color = Color(0xFF14100A), fontWeight = FontWeight.Black) }
+    Box(
+        Modifier.clip(RoundedCornerShape(18.dp))
+            .background(Brush.horizontalGradient(
+                listOf(Crimson, Red, Color(0xFFB8862B), Gold)))
+            .border(1.dp, GoldBright.copy(alpha = 0.8f), RoundedCornerShape(18.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 26.dp, vertical = 13.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, color = Ivory, fontWeight = FontWeight.Black, fontSize = 15.sp)
+    }
 }
-
 @Composable
 fun GhostButton(text: String, color: Color = GoldBright, onClick: () -> Unit) {
     OutlinedButton(onClick = onClick, shape = RoundedCornerShape(16.dp)) {
@@ -623,14 +682,20 @@ fun ErenBackground() {
             painter = painterResource(R.drawable.eren_background),
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            alignment = Alignment.TopCenter,
             modifier = Modifier.fillMaxSize(),
         )
         Box(Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(
-                Bg.copy(alpha = 0.72f), Bg.copy(alpha = 0.55f), Bg.copy(alpha = 0.85f)))))
+                Color.Black.copy(alpha = 0.58f),
+                Blood.copy(alpha = 0.28f),
+                Color.Black.copy(alpha = 0.82f)))))
+        Box(Modifier.fillMaxSize().background(
+            Brush.horizontalGradient(listOf(
+                Color.Black.copy(alpha = 0.45f), Color.Transparent,
+                Color.Black.copy(alpha = 0.45f)))))
     }
 }
-
 @Composable
 fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
     val ctx = LocalContext.current
@@ -652,7 +717,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
             val state = connectors[id] ?: ConnectorState(id)
             val isSelected = id in selected
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(Brush.verticalGradient(listOf(Color(0xFF232028).copy(alpha=0.92f), Color(0xFF100E13).copy(alpha=0.94f))))
                     .border(
                         if (isSelected) 1.5.dp else 1.dp,
                         if (isSelected) Gold else Line,
@@ -736,7 +801,6 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        ErenBackground()
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.padding(horizontal = 20.dp)) { SetupBanner(onOpenSettings) }
         if (active != null) {
@@ -1039,7 +1103,6 @@ fun LiveScreen() {
     val liveChats by AppState.liveChats.collectAsState()
 
     Box(Modifier.fillMaxSize()) {
-        ErenBackground()
     Column(Modifier.fillMaxSize()) {
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState())
@@ -1713,7 +1776,7 @@ fun OrveaField(label: String, value: String, password: Boolean = false, onChange
             else VisualTransformation.None,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = Gold, unfocusedBorderColor = Line,
-            focusedContainerColor = Bg2, unfocusedContainerColor = Bg2,
+            focusedContainerColor = Color(0xFF141218), unfocusedContainerColor = Color(0xFF100E13),
             focusedTextColor = Ivory, unfocusedTextColor = Ivory,
             cursorColor = Gold,
         ),

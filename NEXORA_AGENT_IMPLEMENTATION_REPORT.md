@@ -576,3 +576,11 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   replacement keeps the previous config as an encrypted backup.
 - versionCode 11, versionName 2.2.1. New BrainTest unit tests cover
   every key format, migration, request/reply shapes and error text.
+- Same 2.2.1 also carries آرام's redesign order (23:47): dull brown
+  palette replaced with deep black/charcoal, blood crimson and antique
+  gold; Eren background full-bleed behind every screen with graded dim
+  (no square tiling); in-app drawn Wings of Freedom emblem, battle
+  clouds, hanging chains, the Wall with crimson rim light, fog and
+  sparks; glass cards with glowing gold/crimson borders and accent
+  line; crimson-to-gold gradient buttons; glass bottom bar. No
+  function removed.
