@@ -1,7 +1,7 @@
 package com.aram.nexora
 
 /**
- * VELMARA core: connectors, locked task contracts, intent routing and
+ * EREN AGENT core: connectors, locked task contracts, intent routing and
  * the evidence guard. This file is pure Kotlin (no Android imports) so every
  * safety rule is unit-testable on the JVM.
  *
@@ -538,7 +538,7 @@ object ContractGuard {
 /** Display identity. Package and repository names stay unchanged so 1.0.3
  * installs as an update over 1.0.2. */
 object AppIdentity {
-    const val NAME = "VELMARA"
+    const val NAME = "EREN AGENT"
     const val TAGLINE = "وكيل التواصل"
 }
 
@@ -557,13 +557,42 @@ data class NavState(val screen: AppScreen = AppScreen.CONNECTORS, val miniDismis
         streaming && screen != AppScreen.LIVE && !miniDismissed
 }
 
-enum class Requirement { BRAIN_KEY, TELEGRAM_SETUP, PROXY, YOUTUBE_LINK, DEFERRED }
+enum class Requirement { BRAIN_KEY, TELEGRAM_SETUP, PROXY, YOUTUBE_LINK, DEFERRED, BOT_TOKEN, INSTAGRAM_LINK }
+
+/** Telegram has two real modes side by side; switching never deletes the other. */
+enum class TelegramMode(val arabic: String) {
+    PERSONAL("الحساب الشخصي"),
+    BOT("البوت");
+    companion object {
+        fun parse(raw: String?): TelegramMode =
+            entries.firstOrNull { it.name == raw } ?: PERSONAL
+    }
+}
+
+/** Honest bot limits, shown in-app and enforced by the bot client. */
+object TelegramBotLimits {
+    const val NOT_STARTED =
+        "البوت لا يگدر يراسل شخص ما بدأ محادثة وياه قبل. خلّيه يفتح البوت ويضغط Start أولاً."
+    const val NO_PERSONAL =
+        "البوت ما يشوف محادثات حسابك الشخصي، يراسل باسمه فقط من راسله أو أضافه لمجموعة."
+    const val MTPROTO_NOTE =
+        "بروكسي MTProto يخص الحساب الشخصي فقط ولا ينطبق على البوت؛ البوت يستعمل SOCKS5 أو خادم الويب إن ضبطتهما."
+    fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean {
+        if (stopped || text.isBlank()) return false
+        if (chatType == "private") return true
+        if (botUsername.isBlank()) return false
+        return text.contains("@$botUsername", ignoreCase = true)
+    }
+}
 
 data class SetupState(
     val brainReady: Boolean = false,
     val telegramReady: Boolean = false,
     val proxyConfigured: Boolean = false,
     val youtubeLinked: Boolean = false,
+    val telegramMode: TelegramMode = TelegramMode.PERSONAL,
+    val botReady: Boolean = false,
+    val instagramLinked: Boolean = false,
 ) {
     val coreReady: Boolean get() = brainReady
 }
@@ -578,10 +607,13 @@ object RequirementGate {
     fun missingForConnect(connector: ConnectorId, setup: SetupState): List<Requirement> {
         val missing = mutableListOf<Requirement>()
         when (connector) {
-            ConnectorId.INSTAGRAM -> missing.add(Requirement.DEFERRED)
-            ConnectorId.TELEGRAM -> {
-                if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
-                if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+            ConnectorId.INSTAGRAM -> if (!setup.instagramLinked) missing.add(Requirement.INSTAGRAM_LINK)
+            ConnectorId.TELEGRAM -> when (setup.telegramMode) {
+                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                TelegramMode.PERSONAL -> {
+                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+                }
             }
             ConnectorId.WHATSAPP -> Unit // pairing state is reported by its client
             ConnectorId.YOUTUBE -> if (!setup.youtubeLinked) missing.add(Requirement.YOUTUBE_LINK)
@@ -590,7 +622,8 @@ object RequirementGate {
     }
 
     fun missingForAction(contract: TaskContract, setup: SetupState): List<Requirement> {
-        if (contract.connector == ConnectorId.INSTAGRAM) return listOf(Requirement.DEFERRED)
+        if (contract.connector == ConnectorId.INSTAGRAM && !setup.instagramLinked)
+            return listOf(Requirement.INSTAGRAM_LINK)
         if (contract.connector == ConnectorId.YOUTUBE) {
             return when (contract.action) {
                 AgentAction.SEARCH, AgentAction.PLAY, AgentAction.MESSAGE -> emptyList()
@@ -600,8 +633,13 @@ object RequirementGate {
         val missing = mutableListOf<Requirement>()
         if (!setup.brainReady && contract.message.isNullOrBlank()) missing.add(Requirement.BRAIN_KEY)
         if (contract.connector == ConnectorId.TELEGRAM) {
-            if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
-            if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+            when (setup.telegramMode) {
+                TelegramMode.BOT -> if (!setup.botReady) missing.add(Requirement.BOT_TOKEN)
+                TelegramMode.PERSONAL -> {
+                    if (!setup.telegramReady) missing.add(Requirement.TELEGRAM_SETUP)
+                    if (!setup.proxyConfigured) missing.add(Requirement.PROXY)
+                }
+            }
         }
         return missing
     }
@@ -612,7 +650,9 @@ object RequirementGate {
         Requirement.TELEGRAM_SETUP -> "أدخل بيانات تيليغرام مرة واحدة من الإعدادات."
         Requirement.PROXY -> "تيليغرام محظور بالعراق. أضف بروكسي تيليغرام من الإعدادات."
         Requirement.YOUTUBE_LINK -> "اربط قناة يوتيوب أولاً من الإعدادات."
-        Requirement.DEFERRED -> "إنستغرام قريباً — تركته لاحقاً بأمرك."
+        Requirement.DEFERRED -> "هذا الموصل غير متاح بعد."
+        Requirement.INSTAGRAM_LINK -> "اربط إنستغرام أولاً من الإعدادات بضغطة واحدة."
+        Requirement.BOT_TOKEN -> "ألصق توكن البوت مرة واحدة من الإعدادات."
         null -> ""
     }
 }
@@ -627,12 +667,13 @@ class NoticeGate {
 
 /** Visible settings copy, kept short and professional. */
 object SettingsCopy {
-    val sections = listOf("العقل", "تيليغرام", "بروكسي تيليغرام", "واتساب", "يوتيوب")
+    val sections = listOf("العقل", "تيليغرام", "بروكسي تيليغرام", "واتساب", "يوتيوب", "إنستغرام")
     val fields = listOf(
-        "مفتاح العقل", "حفظ", "اختبار", "إعدادات متقدمة", "نقطة الاتصال", "النموذج",
+        "مفتاح API", "حفظ واتصال", "ربط إنستغرام",
         "ربط قناة يوتيوب", "قطع الربط", "الخادم", "المنفذ", "المستخدم", "كلمة السر",
         "المفتاح", "خادم SOCKS5 وسيط", "خادم MTProto وسيط", "خادم ويب وسيط",
         "رقم الهاتف", "رمز التحقق", "كلمة سر التحقق بخطوتين",
+        "الحساب الشخصي", "البوت", "توكن البوت", "حفظ واتصال البوت",
     )
     val allVisible: List<String> get() = sections + fields
 }

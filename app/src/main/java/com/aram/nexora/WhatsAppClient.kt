@@ -25,7 +25,7 @@ class WhatsAppProtocolClient(private val ctx: Context) : ChatProtocolClient {
     override val events: Flow<ProtoEvent> = bus.events
 
     @Volatile private var state = LoginState(
-        LoginStage.WAIT_PAIRING,
+        LoginStage.DEFERRED,
         "ربط واتساب كجهاز مرتبط يحتاج خطوة بناء إضافية بالمستودع (whatsmeow) لم تُفعَّل بعد. لن أفتح واتساب ولن أدّعي اتصالاً غير حقيقي.",
     )
 

@@ -17,9 +17,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 /**
- * Real Telegram background client inside VELMARA via official TDLib
+ * Real Telegram background client inside EREN AGENT via official TDLib
  * (MTProto). The Telegram app is never launched; آرام logs in inside
- * VELMARA (phone → code → optional 2FA password), and every order runs
+ * EREN AGENT (phone → code → optional 2FA password), and every order runs
  * over the protocol. Iraq block: his saved proxy (SOCKS5 / MTProto /
  * HTTP web) is added to TDLib and ping-verified before Connected.
  */
@@ -103,9 +103,9 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                     apiId = SecretStore.telegramApiId(ctx),
                     apiHash = SecretStore.telegramApiHash(ctx),
                     systemLanguageCode = "ar",
-                    deviceModel = "VELMARA",
+                    deviceModel = "EREN AGENT",
                     systemVersion = android.os.Build.VERSION.RELEASE ?: "",
-                    applicationVersion = "2.0.0",
+                    applicationVersion = "2.1.0",
                 )
                 if (r is TdlResult.Failure) {
                     setState(LoginState(LoginStage.FAILED, "رفض تيليغرام بيانات الاتصال: ${r.message}"))
@@ -123,7 +123,7 @@ class TelegramProtocolClient(private val ctx: Context) : ChatProtocolClient {
                 val me = (c.getMe() as? TdlResult.Success)?.result as? User
                 val name = listOfNotNull(me?.firstName, me?.lastName)
                     .joinToString(" ").trim()
-                setState(LoginState(LoginStage.READY, "متصل بحسابك داخل VELMARA", name))
+                setState(LoginState(LoginStage.READY, "متصل بحسابك داخل EREN AGENT", name))
             }
             is AuthorizationStateLoggingOut, is AuthorizationStateClosing,
             is AuthorizationStateClosed ->

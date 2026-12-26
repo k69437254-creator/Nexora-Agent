@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
@@ -17,9 +18,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Background agent engine (VELMARA 2.0). آرام's conditions:
+ * Background agent engine (EREN AGENT 2.0). آرام's conditions:
  * ممنوع ينقلني للتطبيق — orders are written in لوحة التحكم and executed
  * over each service's protocol inside this app; غرفة المراقبة shows the
  * agent's own work surface Live. No Accessibility, no launching apps,
@@ -30,13 +32,22 @@ object AgentEngine {
     private var job: Job? = null
     private var liveJob: Job? = null
     private var telegram: TelegramProtocolClient? = null
+    private var telegramBot: TelegramBotClient? = null
     private var whatsapp: WhatsAppProtocolClient? = null
+    private var instagram: InstagramProtocolClient? = null
+    private val botRepliedTo = HashSet<String>()
 
     fun clientFor(ctx: Context, connector: ConnectorId): ChatProtocolClient? = when (connector) {
-        ConnectorId.TELEGRAM -> telegram ?: TelegramProtocolClient(ctx.applicationContext)
-            .also { telegram = it; watchLogin(ctx, it) }
+        ConnectorId.TELEGRAM -> when (SecretStore.telegramMode(ctx)) {
+            TelegramMode.BOT -> telegramBot ?: TelegramBotClient(ctx.applicationContext)
+                .also { telegramBot = it; watchLogin(ctx, it) }
+            TelegramMode.PERSONAL -> telegram ?: TelegramProtocolClient(ctx.applicationContext)
+                .also { telegram = it; watchLogin(ctx, it) }
+        }
         ConnectorId.WHATSAPP -> whatsapp ?: WhatsAppProtocolClient(ctx.applicationContext)
             .also { whatsapp = it; watchLogin(ctx, it) }
+        ConnectorId.INSTAGRAM -> instagram ?: InstagramProtocolClient(ctx.applicationContext)
+            .also { instagram = it; watchLogin(ctx, it) }
         else -> null
     }
 
@@ -60,9 +71,25 @@ object AgentEngine {
                                 refreshChats(ctx, client)
                             }
                             LoginStage.FAILED -> fail(ctx, client.connector, event.state.detail)
-                            LoginStage.WAIT_PHONE, LoginStage.WAIT_CODE,
-                            LoginStage.WAIT_PASSWORD, LoginStage.WAIT_PAIRING,
+                            LoginStage.DEFERRED -> {
+                                // Honest end state, never an endless Connecting.
+                                AppState.setConnector(ConnectorState(client.connector,
+                                    ConnectorPhase.DISCONNECTED, event.state.detail))
+                                AppState.statusLine.value = client.connector.displayName
+                                if (AppState.noticeGate.shouldShow(
+                                        "deferred:${client.connector.name}")) {
+                                    AppState.addMessage(ctx, false, event.state.detail)
+                                }
+                                stopLiveBroadcast("لا عمل فعلي الآن")
+                            }
                             LoginStage.NEEDS_SETUP -> {
+                                AppState.setConnector(ConnectorState(client.connector,
+                                    ConnectorPhase.DISCONNECTED, event.state.detail))
+                                AppState.requestedScreen.value = AppScreen.SETTINGS
+                                stopLiveBroadcast("بانتظار الإعداد")
+                            }
+                            LoginStage.WAIT_PHONE, LoginStage.WAIT_CODE,
+                            LoginStage.WAIT_PASSWORD, LoginStage.WAIT_PAIRING -> {
                                 AppState.setConnector(ConnectorState(client.connector,
                                     ConnectorPhase.CONNECTING, event.state.detail))
                                 AppState.requestedScreen.value = AppScreen.SETTINGS
@@ -77,6 +104,15 @@ object AgentEngine {
                             AppState.liveMessages.value.none { it.id == event.message.id }) {
                             AppState.liveMessages.value =
                                 AppState.liveMessages.value + event.message
+                        }
+                        if (!event.message.outgoing) {
+                            ErenNotifier.notify(ctx,
+                                "رسالة ${client.connector.displayName} جديدة",
+                                "${event.message.senderName.ifBlank { "رسالة" }}: " +
+                                    event.message.text.take(90))
+                        }
+                        if (client is TelegramBotClient) {
+                            onBotMessage(ctx, client, event.message)
                         }
                     }
                     is ProtoEvent.MessageSent -> Unit
@@ -97,6 +133,80 @@ object AgentEngine {
         }
     }
 
+    /** Bot conversations are conducted live: private chats answered,
+     *  groups only when the bot is mentioned, «توقف» stops replies. */
+    private fun onBotMessage(ctx: Context, bot: TelegramBotClient, msg: ProtoMessage) {
+        if (msg.outgoing) return
+        val username = bot.identity?.username.orEmpty()
+        if (!TelegramBotLimits.shouldAutoReply(
+                bot.chatType(msg.chatId), msg.text, username, AppState.stopLatched.value)) return
+        val key = msg.chatId + ":" + msg.id
+        synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
+        // A locked contract on another chat outranks free bot replies.
+        val active = AppState.activeContract.value
+        if (active != null && active.connector == ConnectorId.TELEGRAM) return
+        scope.launch {
+            val chat = bot.chats().getOrNull()?.firstOrNull { it.id == msg.chatId }
+            AppState.liveChat.value = chat
+            AppState.liveMessages.value = bot.history(msg.chatId).getOrElse { listOf(msg) }
+            startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: msg.senderName}")
+            AppState.step(ctx, "وصلت رسالة للبوت من ${msg.senderName}: ${msg.text.take(80)}")
+            val contract = TaskContract("bot-" + System.currentTimeMillis(), msg.text,
+                ConnectorId.TELEGRAM, person = chat?.title ?: msg.senderName,
+                action = AgentAction.REPLY_PERSON, continuous = true)
+            val history = bot.history(msg.chatId).getOrElse { listOf(msg) }
+                .takeLast(16).joinToString("\n") {
+                    (if (it.outgoing) "البوت: " else "${it.senderName}: ") + it.text
+                }
+            val reply = BrainClient.composeReply(ctx, contract, msg.text, history).getOrNull()
+            if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
+                AppState.stopLatched.value) {
+                AppState.step(ctx, "ما رديت على ${msg.senderName} — تعذرت صياغة رد مناسب أو العمل متوقف.")
+                stopLiveBroadcast("بانتظار رسالة جديدة للبوت")
+                return@launch
+            }
+            bot.sendText(msg.chatId, reply)
+                .onSuccess { id ->
+                    AppState.step(ctx, "رد البوت على ${chat?.title ?: msg.senderName} — معرف الرسالة $id")
+                    AppState.liveMessages.value = bot.history(msg.chatId).getOrElse { history.let { emptyList() } }
+                }
+                .onFailure { AppState.step(ctx, "فشل رد البوت: ${it.message}") }
+            stopLiveBroadcast("بانتظار رسالة جديدة للبوت")
+        }
+    }
+
+    /** Open one bot/personal conversation in the control room. */
+    fun openLiveChat(ctx: Context, chat: ProtoChat) {
+        AppState.liveChat.value = chat
+        val connector = AppState.liveStream.value.connector ?: ConnectorId.TELEGRAM
+        scope.launch {
+            val client = clientFor(ctx, connector)
+            AppState.liveMessages.value = client?.history(chat.id)?.getOrElse { emptyList() }
+                ?: emptyList()
+            AppState.liveFrame("protocol", connector, "محادثة ${chat.title}",
+                AppState.liveMessages.value.takeLast(10).map {
+                    (if (it.outgoing) "أنا: " else "${it.senderName}: ") + it.text
+                })
+        }
+    }
+
+    /** آرام writes directly into the open conversation from the live room. */
+    fun sendToLiveChat(ctx: Context, text: String) {
+        val chat = AppState.liveChat.value ?: return
+        val connector = AppState.liveStream.value.connector ?: ConnectorId.TELEGRAM
+        scope.launch {
+            val client = clientFor(ctx, connector) ?: return@launch
+            if (client.loginState().stage != LoginStage.READY) client.start()
+            client.sendText(chat.id, text)
+                .onSuccess { id ->
+                    AppState.step(ctx, "أرسلت إلى ${chat.title} — معرف الرسالة $id")
+                    AppState.liveMessages.value =
+                        client.history(chat.id).getOrElse { AppState.liveMessages.value }
+                }
+                .onFailure { AppState.addMessage(ctx, false, "فشل الإرسال: ${it.message}") }
+        }
+    }
+
     /** Continuous Live frames of the agent's own protocol work surface. */
     fun startLiveBroadcast(contract: TaskContract?, title: String) {
         liveJob?.cancel()
@@ -105,10 +215,31 @@ object AgentEngine {
             listOf("بدأ بث سطح عمل الوكيل داخل ${AppIdentity.NAME}…"))
         liveJob = scope.launch {
             while (true) {
-                delay(250)
+                delay(500)
                 val cur = AppState.liveStream.value
                 if (!cur.streaming || AppState.stopLatched.value) break
-                AppState.liveFrame("protocol", connector, cur.title, cur.lines, cur.progressPercent)
+                val elapsed = if (cur.startedAtMs > 0)
+                    (System.currentTimeMillis() - cur.startedAtMs) / 1000 else 0
+                val phase = connector?.let { AppState.connectors.value[it] }
+                val login = connector?.let { AppState.loginStates.value[it] }
+                val lastStep = AppState.messages.value.lastOrNull { it.isStep }?.text.orEmpty()
+                val liveChat = AppState.liveChat.value
+                val lines = buildList {
+                    phase?.let { add("${it.label} — ${elapsed} ثانية") }
+                    login?.detail?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    AppState.activeContract.value?.let {
+                        add("الأمر المقفل: ${it.originalOrder.take(90)}")
+                    }
+                    liveChat?.let {
+                        add("المحادثة المفتوحة: ${it.title}")
+                        AppState.liveMessages.value.takeLast(4).forEach { m ->
+                            add((if (m.outgoing) "أنا: " else "${m.senderName}: ") + m.text.take(90))
+                        }
+                    }
+                    if (lastStep.isNotBlank()) add(lastStep)
+                    if (isEmpty()) add("أعمل الآن داخل ${connector?.displayName ?: AppIdentity.NAME}…")
+                }
+                AppState.liveFrame("protocol", connector, cur.title, lines, cur.progressPercent)
             }
         }
     }
@@ -128,7 +259,7 @@ object AgentEngine {
         if (active != null) {
             AppState.step(ctx, "توقفت فوراً عن مهمة ${active.connector.displayName}. $reason")
         }
-        AgentForegroundService.stop(ctx)
+        AgentForegroundService.start(ctx, "${AppIdentity.NAME} يعمل بالخلفية")
     }
 
     fun clearStopForNewOrder() { AppState.stopLatched.value = false }
@@ -138,16 +269,14 @@ object AgentEngine {
         telegramReady = SecretStore.telegramReady(ctx),
         proxyConfigured = SecretStore.proxyConfigured(ctx),
         youtubeLinked = SecretStore.youtubeOAuthReady(ctx),
+        telegramMode = SecretStore.telegramMode(ctx),
+        botReady = SecretStore.botReady(ctx),
+        instagramLinked = SecretStore.instagramReady(ctx),
     )
 
-    /** Connect inside VELMARA only. Never launches the real app. */
+    /** Connect inside EREN AGENT only. Never launches the real app. */
     fun connect(ctx: Context, connector: ConnectorId) {
         clearStopForNewOrder()
-        if (connector == ConnectorId.INSTAGRAM) {
-            AppState.setConnector(ConnectorState(connector, ConnectorPhase.DISCONNECTED, "قريباً"))
-            AppState.addMessage(ctx, false, "إنستغرام قريباً — تركته لاحقاً بأمرك.")
-            return
-        }
         val missing = RequirementGate.missingForConnect(connector, setupState(ctx))
             .filter { it != Requirement.YOUTUBE_LINK }
         if (missing.isNotEmpty()) {
@@ -166,8 +295,18 @@ object AgentEngine {
         job?.cancel()
         job = scope.launch {
             try {
-                if (connector == ConnectorId.YOUTUBE) connectYouTube(ctx)
-                else clientFor(ctx, connector)?.start()
+                val finished = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+                    if (connector == ConnectorId.YOUTUBE) connectYouTube(ctx)
+                    else clientFor(ctx, connector)?.start()
+                    true
+                }
+                if (finished == null &&
+                    AppState.connectors.value[connector]?.phase == ConnectorPhase.CONNECTING) {
+                    fail(ctx, connector,
+                        "انتهت مهلة الاتصال بـ${connector.displayName} دون رد. " +
+                            "تحقق من النت والبروكسي ثم حاول من جديد.")
+                    stopLiveBroadcast("انتهت مهلة الاتصال")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -211,10 +350,6 @@ object AgentEngine {
 
     fun execute(ctx: Context, contract: TaskContract) {
         clearStopForNewOrder()
-        if (contract.connector == ConnectorId.INSTAGRAM) {
-            AppState.addMessage(ctx, false, "إنستغرام قريباً — تركته لاحقاً بأمرك. لم يُنفَّذ شيء.")
-            return
-        }
         val missing = RequirementGate.missingForAction(contract, setupState(ctx))
         if (missing.isNotEmpty()) {
             AppState.showSetupOnce(ctx, missing)
@@ -239,7 +374,7 @@ object AgentEngine {
                     AppState.activeContract.value = null
                 }
                 stopLiveBroadcast("انتهت المهمة")
-                AgentForegroundService.stop(ctx)
+                AgentForegroundService.start(ctx, "${AppIdentity.NAME} يعمل بالخلفية")
             }
         }
     }
@@ -255,7 +390,7 @@ object AgentEngine {
                 startLiveBroadcast(contract, "أعمل على يوتيوب بالخلفية")
                 YouTubeEngine.execute(ctx, contract)
             }
-            ConnectorId.TELEGRAM, ConnectorId.WHATSAPP -> {
+            ConnectorId.TELEGRAM, ConnectorId.WHATSAPP, ConnectorId.INSTAGRAM -> {
                 val client = clientFor(ctx, contract.connector) ?: return
                 startLiveBroadcast(contract, "أعمل داخل ${contract.connector.displayName}")
                 val login = client.start()
@@ -313,11 +448,12 @@ object AgentEngine {
                     AppState.addMessage(ctx, false, outcome.failure)
                 }
             }
-            ConnectorId.INSTAGRAM -> Unit
         }
     }
 
-    /** Login steps from settings, inside VELMARA only. */
+    /** Login steps from settings, inside EREN AGENT only. */
+    const val CONNECT_TIMEOUT_MS = 45_000L
+
     fun submitLogin(ctx: Context, connector: ConnectorId, kind: String, value: String) {
         val client = clientFor(ctx, connector) ?: return
         scope.launch {
@@ -335,13 +471,21 @@ class AgentForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // The whole start path is guarded: a notification or promotion
+        // failure must stop this service, never crash the process.
+        return runCatching { startForegroundGuarded(intent) }
+            .getOrElse { stopSelf(); START_NOT_STICKY }
+    }
+
+    private fun startForegroundGuarded(intent: Intent?): Int {
         if (intent?.action == ACTION_STOP) {
-            AgentEngine.stopAll(applicationContext, "أوقفته من الإشعار.")
+            runCatching { AgentEngine.stopAll(applicationContext, "أوقفته من الإشعار.") }
             stopSelf()
             return START_NOT_STICKY
         }
         val text = intent?.getStringExtra("text") ?: "${AppIdentity.NAME} يعمل"
         val nm = getSystemService(NotificationManager::class.java)
+            ?: run { stopSelf(); return START_NOT_STICKY }
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, AppIdentity.NAME, NotificationManager.IMPORTANCE_LOW))
         val stopIntent = PendingIntent.getService(
@@ -354,11 +498,38 @@ class AgentForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(AppIdentity.NAME)
             .setContentText(text)
+            .setSubText("Aram Aoyal dev")
+            .setColor(0xFF8A3324.toInt())
+            .setLargeIcon(runCatching {
+                android.graphics.BitmapFactory.decodeResource(resources, R.drawable.eren_icon)
+            }.getOrNull())
             .setContentIntent(openIntent)
             .addAction(0, "توقف", stopIntent)
             .setOngoing(true)
             .build()
-        startForeground(7, notification)
+        // Android 14+ (targetSdk 35): pass the declared specialUse type
+        // explicitly; never let foreground promotion crash the process.
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(7, notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(7, notification)
+            }
+        }.onFailure { stopSelf(); return START_NOT_STICKY }
+        // Resume a configured Telegram mode in the background only when
+        // its setup is already complete; never force a settings screen
+        // or a half-configured connection from boot/service start.
+        runCatching {
+            val ready = when (SecretStore.telegramMode(applicationContext)) {
+                TelegramMode.BOT -> SecretStore.botReady(applicationContext)
+                TelegramMode.PERSONAL -> SecretStore.telegramReady(applicationContext) &&
+                    SecretStore.proxyConfigured(applicationContext)
+            }
+            if (ready && SecretStore.brainReady(applicationContext)) {
+                AgentEngine.connect(applicationContext, ConnectorId.TELEGRAM)
+            }
+        }
         return START_STICKY
     }
 
@@ -366,11 +537,66 @@ class AgentForegroundService : Service() {
         private const val CHANNEL = "nexora_agent"
         private const val ACTION_STOP = "com.aram.nexora.STOP"
         fun start(ctx: Context, text: String) {
-            val i = Intent(ctx, AgentForegroundService::class.java).putExtra("text", text)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            runCatching {
+                val i = Intent(ctx, AgentForegroundService::class.java).putExtra("text", text)
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            }
         }
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, AgentForegroundService::class.java))
         }
+    }
+}
+
+/** Luxury EREN AGENT notifications for real events only, de-duplicated. */
+object ErenNotifier {
+    private const val CHANNEL = "eren_events"
+    private val lastSent = HashMap<String, Long>()
+    @Synchronized
+    fun notify(ctx: Context, title: String, text: String) {
+        runCatching { notifyGuarded(ctx, title, text) }
+    }
+
+    private fun notifyGuarded(ctx: Context, title: String, text: String) {
+        val key = "$title|$text"
+        val now = System.currentTimeMillis()
+        if (now - (lastSent[key] ?: 0L) < 60_000L) return
+        lastSent[key] = now
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(NotificationChannel(
+            CHANNEL, "EREN AGENT", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "أحداث الوكيل الحقيقية"
+        })
+        val open = PendingIntent.getActivity(ctx, 3,
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val n = NotificationCompat.Builder(ctx, CHANNEL)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setLargeIcon(runCatching {
+                android.graphics.BitmapFactory.decodeResource(
+                    ctx.resources, R.drawable.eren_icon)
+            }.getOrNull())
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSubText("EREN AGENT • Aram Aoyal dev")
+            .setColor(0xFF8A3324.toInt())
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        runCatching { nm.notify((now % 100000).toInt() + 100, n) }
+    }
+}
+
+/** Restart the always-on agent after reboot / app update. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        // FGS launch from boot can be restricted on modern Android;
+        // failure must never crash the process.
+        runCatching {
+            AgentForegroundService.start(context, "${AppIdentity.NAME} يعمل بالخلفية")
+        }
+        // Protocol clients resume from the foreground service once it is
+        // actually running, not synchronously inside a broadcast.
     }
 }

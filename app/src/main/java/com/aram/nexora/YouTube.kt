@@ -136,7 +136,7 @@ object YouTubeOAuth {
             (System.currentTimeMillis() + (expiresIn - 60) * 1000).toString())
     }
 
-    /** Handle the redirect back into VELMARA: verify state, exchange the code. */
+    /** Handle the redirect back into EREN AGENT: verify state, exchange the code. */
     suspend fun handleRedirect(ctx: Context, uri: Uri): Result<String> {
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {

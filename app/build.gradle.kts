@@ -10,8 +10,8 @@ android {
         applicationId = "com.aram.nexora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.0"
+        versionCode = 10
+        versionName = "2.2.0"
     }
     // Release signing credentials come only from environment variables
     // (GitHub Actions secrets), never from the repository.
@@ -24,6 +24,18 @@ android {
                 keyAlias = System.getenv("NEXORA_KEY_ALIAS") ?: "nexora"
                 keyPassword = System.getenv("NEXORA_KEY_PASSWORD") ?: System.getenv("NEXORA_KEYSTORE_PASSWORD")
             }
+        }
+    }
+    // Local debug builds use آرام's existing signing key when present
+    // (signing/ is gitignored) so updates install over his current app;
+    // CI without the file falls back to the default debug key.
+    val localDebugKs = rootProject.file("signing/debug.keystore")
+    if (localDebugKs.exists()) {
+        signingConfigs.getByName("debug") {
+            storeFile = localDebugKs
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
         }
     }
     buildTypes { getByName("release") {

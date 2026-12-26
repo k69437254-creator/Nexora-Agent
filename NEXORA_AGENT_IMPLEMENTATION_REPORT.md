@@ -333,3 +333,227 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - اختبارات: 33 اختبار وحدة OK محلياً (منها سيناريوهات بروتوكول:
   رد على شخص بمعرف دليل، نص حرفي، شخص مجهول صفر إرسال، غير مسجل
   صفر إرسال، رد مستمر بنفس المحادثة حتى توقف وتجاهل غير الشخص).
+
+---
+
+# EREN AGENT 2.1.0 — تقرير التنفيذ (2026-12-26 Asia/Baghdad)
+
+**Aram Aoyal dev**
+
+- الاسم EREN AGENT في كل النصوص الظاهرة والإشعارات واسم APK؛ package
+  `com.aram.nexora` والتوقيع والبيانات كما هي، تثبت تحديثاً فوق 2.0.0.
+- أيقونة التطبيق صورة إيرين التي أرسلها آرام كما هي تماماً
+  (`eren_icon.jpg` بايتاً ببايت، ونسخ تحجيم فقط لأيقونات launcher)،
+  وخلفية لوحة التحكم وغرفة المراقبة صورته الطولية بعد إزالة كل الكتابة
+  منها وتعتيمها لقراءة الرسائل.
+- هوية بصرية مستوحاة من هجوم العمالقة: ألوان ترابية/برونزية/دموية
+  داكنة، جدار حجر وضباب وشرر مرسوم أصلاً، خط Cairo، بطاقات وانتقالات
+  سينمائية في الشاشات الأربع. شعارات Telegram/WhatsApp/Instagram/YouTube
+  الحقيقية المميزة بدل حروف T/W/I/Y.
+- شخصية إيرين قاسية باردة حاسمة، عراقي فقط نهائياً مع دمج فصحى أحياناً،
+  يعرف مطوّره آرام أويال (Aram Aoyal dev) وحقائق آرام التي قالها،
+  وممنوع إفشاؤها في محادثات البوت/الموصلات.
+- **تيليغرام وضعان**: «الحساب الشخصي» القديم كما هو (TDLib + api_id/
+  api_hash + بروكسي SOCKS5/MTProto/ويب)، و«البوت» الجديد بجانبه: توكن
+  BotFather فقط محفوظ مشفراً، getMe قبل Connected مع الاسم و@username
+  والصورة، getUpdates long polling بـoffset محفوظ ومنع تكرار،
+  sendMessage بمعرف رسالة حقيقي كدليل، رد تلقائي على الخاص ومنشن
+  المجموعات، محادثات البوت كلها في غرفة المراقبة مع فتح أي محادثة
+  والرد المباشر أو بأمر، وحدود صادقة معلنة (لا مراسلة من لم يبدأ،
+  لا رؤية محادثات شخصية، MTProto لا ينطبق على البوت).
+- غرفة المراقبة بث حي فعلي متغير كل 500ms لسطح عمل الوكيل، وصدق عند
+  عدم العمل، ومهلة اتصال 45 ثانية لكل الموصلات ثم فشل بسببه دون تكرار
+  (واتساب حالته الصادقة DEFERRED لا Connecting عالق).
+- **يوتيوب**: زر ربط واحد بسيط، تحقق قناة قبل Connected، إدارة/نشر/
+  تعليقات بعد الربط. حدّ المطوّر الصادق: خدمة الربط غير مفعّلة بعد
+  (Client ID فارغ) فلا ادعاء ربط؛ البحث والتشغيل داخل التطبيق يعملان.
+- **إنستغرام**: فُعّل بدل «قريباً» بعميل Meta Graph API رسمي (محادثات/
+  تاريخ/إرسال بمعرف حقيقي/استطلاع وارد) وزر ربط واحد. حدّ المطوّر
+  الصادق: يحتاج App ID وموافقة Meta (App Review) قبل أن يقدر آرام
+  الربط؛ قبلها يقول ذلك بصدق، لا Connected كاذب ولا زر ميت.
+- **العقل**: خانة مفتاح API واحدة فقط؛ نظام ذكي يكتشف المزوّد والنموذج
+  من صيغة المفتاح (OpenRouter/Claude/Gemini/Groq/xAI/Perplexity/
+  Mistral/DeepSeek/OpenAI/Together) ويتحقق باتصال حقيقي قبل الحفظ
+  المشفر، ومفتاحه الحالي بنقطة اتصاله يبقى شغالاً دون تغيير.
+- **الخلفية دائماً**: خدمة أمامية دائمة، استئناف بعد إعادة تشغيل
+  الهاتف/تحديث التطبيق، إشعارات فخمة بهوية EREN AGENT للأحداث الحقيقية
+  فقط دون تكرار، وزر استثناء البطارية بالإعدادات. الإغلاق القسري يوقفه
+  حتى يفتحه آرام من جديد — حدّ صادق معلن داخل التطبيق.
+- اختبارات وحدة: **OK (42 tests)** محلياً (بوت: getMe/وارد ورد بدليل/
+  offset/صفر إرسال لمن لم يبدأ/استمرار حتى توقف/تبديل الوضع/رد تلقائي/
+  ذكر ونفي وسؤال؛ مفتاح ذكي؛ بوابة إنستغرام؛ سيناريوهات سابقة).
+  بناء يدوي مكافئ لأن Gradle لا يصل للمستودعات في بيئة البناء؛ lint
+  والمحاكي لم يُشغَّلا، ولا ادعاء اختبار حي على هاتف آرام.
+- APK: `app/build/outputs/apk/debug/eren-agent-2.1.0-debug.apk`،
+  الحجم **51,178,642 بايت**، SHA-256
+  `f2a114b323f5785e1acabf62d8ec13f933f221eab1c1f52b12ccbed63bd0516d`،
+  نفس شهادة التوقيع الحالية
+  `D2:B4:79:2A:05:09:EE:93:18:BF:4E:18:85:6E:F1:06:8B:5B:CF:A7:31:F4:C5:4E:EE:D0:D0:70:EA:B5:E5:64`
+  فتثبت تحديثاً فوق الحالية دون حذف ودون فقدان الإعدادات والبروكسي.
+- حدّ رفع المستودع: أداة الرفع نصية، فالصور الثنائية (الأيقونة والخلفية
+  ونسخ mipmap) موجودة في APK المحلي ولا تُرفع بها؛ رفع الكود وحده
+  للمستودع يكسر بناء CI لنقص `R.drawable.eren_icon` و
+  `R.drawable.eren_background` حتى تُرفع الصور بطريق آخر.
+
+---
+
+# EREN AGENT 2.1.1 — إصلاح انهيار الإقلاع (2026-12-26 Asia/Baghdad)
+
+**Aram Aoyal dev**
+
+- العَرَض الحي: آرام ثبّت 2.1.0، الأيقونة بصورة إيرين، الضغط يُظهر شاشة
+  البدء لحظة ثم يرجع لسطح المكتب قبل أي واجهة، ويتكرر.
+- السبب بدليل: بناء 2.1.0 اليدوي حقن في المانيفست المدمج مزوّد
+  `androidx.startup.InitializationProvider` بثلاثة مهيّئات، منها
+  `androidx.lifecycle.ProcessLifecycleInitializer`، وكلاسه **غير معرّف في
+  أي dex** من ملفات APK السبعة (فحص dexdump وتحليل dex: صفر تعريف)،
+  بينما المهيّئان الآخران معرّفان. عند الإقلاع ينشئ
+  InitializationProvider المهيّئات انعكاسياً فيرمي ClassNotFound قبل
+  MainActivity. نسخة 2.0.0 التي اشتغلت على هاتفه لم تحتوِ المزوّد أصلاً.
+- الإصلاح: إزالة المزوّد وProfileInstallReceiver من المانيفست
+  (`tools:node="remove"` في المصدر، وبلا حقن في البناء اليدوي)،
+  تحصين الخدمة الأمامية بتمرير نوع `specialUse` صراحة على أندرويد 14+
+  و`runCatching` حول الترقية والبدء، وتحصين BootReceiver. لا حذف لأي
+  وظيفة من 2.1.0 (وضعا تيليغرام والبوت، البث الحي، الهوية، المفتاح
+  الذكي، الخلفية الدائمة).
+- الإصدار **2.1.1**، versionCode **7**، package `com.aram.nexora`.
+- اختبارات وحدة: **OK (42 tests)** حرفياً، بناء يدوي مكافئ؛ lint
+  والمحاكي لم يُشغَّلا، ولا ادعاء اختبار حي على هاتف آرام.
+- APK: `app/build/outputs/apk/debug/eren-agent-2.1.1-debug.apk`،
+  الحجم **51,178,642 بايت**، SHA-256
+  `c389a02048a6a24dc29a738530317677127db63d81e55e8740e9b0c27e2f538d`،
+  نفس شهادة توقيع 2.1.0 حرفياً
+  `d2b4792a0509ee9318bf4e18856ef1068b5bcfa731f4c54eeed0d070eab5e564`
+  فتثبت تحديثاً فوقها دون حذف. المانيفست المدمج بلا provider، وفيه
+  `eren_icon.jpg` و`eren_background.jpg` وأيقونات mipmap.
+- حدّ رفع المستودع كما في 2.1.0: الصور الثنائية لا تُرفع بأداة الرفع
+  النصية، فلم يُرفع الكود حتى لا ينكسر بناء CI؛ النسخة الكاملة محلية.
+
+---
+
+# EREN AGENT 2.1.2 — فحص منظومة الإقلاع كاملة (2026-12-26 Asia/Baghdad)
+
+**Aram Aoyal dev**
+
+- العَرَض الحي: آرام ثبّت 2.1.1 وقال «ما زال نفس المشكلة هذه!»، أي إن
+  إزالة InitializationProvider وحدها لم تكفِ؛ التطبيق ينهار عند الفتح
+  قبل الواجهة. لا يُعاد إعلان ذلك الإصلاح كافياً.
+- فحص مقارن مكوّناً مكوّناً بين 2.0.0 الشغالة على هاتفه و2.1.1
+  (مانيفست مدمج بـaapt2، تحليل dex كامل للأنواع المرجعية والمعرّفة
+  والطرق): 2.0.0 فيها 3 ملفات dex و31,252 كلاساً معرّفاً ومكتبتا
+  TDLib arm فقط وحجم 28,657,294 بايت. أما 2.1.1 ففيها 7 ملفات dex
+  و36,555 كلاساً معرّفاً و822 ملفاً وحجم 51,178,642 بايت، لأن بناءها
+  اليدوي جمع **كل** ملفات AAR/JAR في مجلدات الأدوات: appcompat
+  وmaterial وconstraintlayout وrecyclerview وroom وsqlite وML Kit
+  وFirebase/GMS وWorkManager ومكتبات VPN غريبة (`com.tim.basevpn`)
+  وjunit، مع 134 نوعاً مرجعياً غير معرّف إضافياً عن 2.0.0، ومكتبات
+  TDLib لأربع معماريات منها x86/x86_64. هذا تلوث تبعيات بنيوي، لا
+  يحتاجه التطبيق (استيراداته androidx.activity/compose/material3/
+  core وTDLib فقط).
+- فروق إقلاع ثانية بدليل من الكود: في 2.1.x كان طلب إذن الإشعارات
+  وبدء الخدمة الأمامية يحدثان في `onCreate` **قبل** `setContent`،
+  و`AgentForegroundService.onStartCommand` كان يبني الإشعار ويفك صورة
+  إيرين خارج أي حماية (الحماية حول `startForeground` فقط)، فأي استثناء
+  هناك ينهار العملية قبل الواجهة. وفي 2.0.0 لم يكن أيٌّ منهما عند
+  الإقلاع. كذلك BootReceiver كان يستدعي اتصال تيليغرام تزامنياً داخل
+  البث. الصور والخطوط والشعارات فُحصت: أحجامها متواضعة وموجودة في
+  resources وقيم R تطابقها، فليست نفاد ذاكرة ولا مورداً مفقوداً.
+- الإصلاح المنظومي: (1) إعادة البناء بوصفة 2.0.0 المنسّقة نفسها
+  (نفس قائمة dep_jars ومجلدات AAR)، لا جمع كل شيء؛ (2) الواجهة أولاً:
+  `setContent` قبل أي عمل اختياري، وتأجيل التاريخ وإذن الإشعارات
+  والخدمة الأمامية 900ms بعد أول إطار وكلها محمية؛ (3) حماية مسار
+  بدء الخدمة كاملاً وفك الصورة وErenNotifier، وفشلها يوقف الخدمة لا
+  العملية؛ (4) BootReceiver لا يتصل بتيليغرام داخل البث، والاستئناف
+  من الخدمة بعد قيامها وفقط إن الإعداد مكتمل فعلاً؛ (5) مسجل انهيار
+  يكتب آخر stack trace في `filesDir/nexora/crash.txt` للتشخيص؛
+  (6) تصحيح عنصر إزالة ProfileInstallReceiver إلى `receiver` في
+  المصدر. لا حذف لأي وظيفة من 2.1.1.
+- الإصدار **2.1.2**، versionCode **8**، package `com.aram.nexora`،
+  minSdk 26، targetSdk 35.
+- اختبارات وحدة: **OK (42 tests)** حرفياً. بناء يدوي مكافئ بوصفة
+  2.0.0 المنسّقة؛ lint والمحاكي لم يُشغَّلا، ولا ادعاء اختبار حي على
+  هاتف آرام — تجربته هي الحكم.
+- APK: `app/build/outputs/apk/debug/eren-agent-2.1.2-debug.apk`،
+  الحجم **29,219,465 بايت**، SHA-256
+  `8569c04491a722a1740f256924476e39e0c1a04046074288abfa16f9948c9f07`،
+  نفس شهادة توقيع 2.1.1 حرفياً
+  `d2b4792a0509ee9318bf4e18856ef1068b5bcfa731f4c54eeed0d070eab5e564`
+  فتثبت تحديثاً فوقها دون حذف ودون فقدان الإعدادات. التحقق: 3 ملفات
+  dex و31,314 كلاساً معرّفاً وصفر تكرار، مكتبتا TDLib arm فقط،
+  المانيفست بلا provider وكل مكوّناته (MainActivity و
+  OAuthRedirectActivity وBootReceiver وAgentForegroundService)
+  معرّفة في dex، وzipalign بمحاذاة صفحات للمكتبات الأصلية.
+- حدّ رفع المستودع كما قبل: الصور الثنائية لا تُرفع بأداة الرفع
+  النصية، فلم يُرفع الكود حتى لا ينكسر بناء CI؛ النسخة الكاملة محلية.
+
+---
+
+# EREN AGENT 2.1.3 — إصلاح رفض التثبيت (2026-12-26 Asia/Baghdad)
+
+**Aram Aoyal dev**
+
+- العَرَض الحي: آرام نزّل 2.1.2 (29.22 MB بلقطته) وحاول تثبيتها
+  تحديثاً فظهر حوار أندرويد «EREN AGENT — التطبيق ليس مثبتًا».
+- فحص مقارن فعلي بين 2.0.0 و2.1.1 المثبتتين عنده و2.1.2 المرفوضة:
+  شهادة التوقيع واحدة حرفياً في الثلاثة
+  (`d2b4792a…eab5e564`، apksigner verify v2+v3 ناجح)، package
+  `com.aram.nexora`، versionCode 5/7/8، minSdk 26، targetSdk 35،
+  والمانيفست المدمج في 2.1.1 و2.1.2 متطابق عدا الإصدار ومعرّفات
+  الموارد — بما فيه إذن `FOREGROUND_SERVICE_SPECIAL_USE` ونوع
+  `specialUse` وخاصية `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`، فليست هي
+  سبب الرفض. مكتبات TDLib arm64/armeabi في 2.1.2 كما في 2.0.0،
+  وdex سليم (dexdump)، ولا ملفات مكررة، وzipalign سليم.
+- الفرق البنيوي الوحيد المانع للتثبيت: بناء 2.1.2 اليدوي أعاد ضغط
+  **كل** ملفات APK ومنها `resources.arsc` (Deflated، وبداية بياناته
+  غير محاذاة على 4 بايت)، بينما 2.1.1 المثبتة عنده فيها
+  `resources.arsc` مخزّن دون ضغط (Stored) ومحاذى. أندرويد 11+
+  يرفض تثبيت تطبيق targetSdk>=30 جدول موارده مضغوط أو غير محاذى
+  (`INSTALL_PARSE_FAILED_RESOURCES_ARSC_COMPRESSED`)، ويظهر للمستخدم
+  «التطبيق ليس مثبتًا» فقط.
+- الإصلاح: الحفاظ على طريقة ضغط aapt2 الأصلية لكل ملف عند التجميع
+  (resources.arsc وPNG مخزّنة كما خرجت من aapt2، والباقي مضغوط)،
+  ثم zipalign. لا حذف لأي وظيفة؛ الكود كما في 2.1.2 تماماً.
+- الإصدار **2.1.3**، versionCode **9**، package `com.aram.nexora`.
+- اختبارات وحدة: **OK (42 tests)** حرفياً. بناء يدوي مكافئ؛ lint
+  والمحاكي لم يُشغَّلا، ولا ادعاء إثبات هاتف — تجربة آرام هي الحكم.
+- APK: `app/build/outputs/apk/debug/eren-agent-2.1.3-debug.apk`،
+  الحجم **29,698,697 بايت**، SHA-256
+  `4ba66c63f39079da4deb07f4e4e5fc440036799b0e442d4d8cdf262dd772a940`،
+  نفس شهادة النسخة المثبتة عنده حرفياً فتثبت تحديثاً دون حذف ودون
+  فقدان الإعدادات. التحقق: `resources.arsc` Stored وبداية بياناته
+  محاذاة على 4 بايت، zipalign ‏(-p 4 و-P 16) سليم، المانيفست فيه
+  BootReceiver وAgentForegroundService بنوع specialUse وخاصيته،
+  وصورتا الأيقونة والخلفية موجودتان.
+- حدّ رفع المستودع كما قبل: الصور الثنائية لا تُرفع بأداة الرفع
+  النصية، فلم يُرفع الكود حتى لا ينكسر بناء CI؛ النسخة الكاملة محلية.
+
+## EREN AGENT 2.2.0 — official Gradle build route (2026-12-26)
+
+- آرام installed 2.1.3 and it still crashed on launch before any UI
+  (video 23:28 Asia/Baghdad). The manual equivalent build is treated
+  as the root suspect; no more manual APK patching.
+- Local official Gradle was tried with the local JDK 17, Gradle 8.9,
+  Android SDK 35 and the existing dependency cache (offline, fresh
+  GRADLE_USER_HOME, proxy unset): the Gradle daemon greeting fails in
+  this environment (`Could not receive a message from the daemon`,
+  unexpected type tag), so no official local APK could be produced
+  here. This is an environment limit, not a code result.
+- Official route prepared: GitHub Actions workflow decodes binary
+  assets from `assets-base64/` text files (Eren icon/background,
+  launcher PNGs, Cairo fonts, gradle-wrapper.jar; SHA-256 verified),
+  restores the existing signing key from the
+  `NEXORA_DEBUG_KEYSTORE_BASE64` Actions secret (same certificate, so
+  the APK installs as an update without uninstall), then runs
+  `./gradlew testDebugUnitTest` and `./gradlew assembleDebug` and
+  verifies the APK signature before uploading `eren-agent-debug-apk`.
+- Startup hardening: uncaught crashes now open a plain-Views Arabic
+  error screen (`CrashActivity`, no Compose) showing the stack trace
+  instead of silently returning to the launcher, with a 15s loop
+  guard; secret reads during first composition are guarded/remembered.
+- versionCode 10, versionName 2.2.0, package `com.aram.nexora`.
+- Unit tests locally: `OK (42 tests)` literal (JUnitCore over
+  NexoraCoreTest + ProtocolTest + BotTest). No phone proof claimed;
+  آرام's live install/open is the judge.
+- Owner steps still required (integration cannot push workflows or
+  secrets): add the `NEXORA_DEBUG_KEYSTORE_BASE64` secret and upload
+  the prepared `android.yml` workflow, then the build runs on push.

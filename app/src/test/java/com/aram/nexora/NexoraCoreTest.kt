@@ -215,7 +215,7 @@ class NexoraCoreTest {
     // ---- 1.0.3: آرام's live failures across ALL four connectors ----
 
     @Test fun identityIsOrvea() {
-        assertEquals("VELMARA", AppIdentity.NAME)
+        assertEquals("EREN AGENT", AppIdentity.NAME)
     }
 
     @Test fun singleActiveScreenStructurally() {
@@ -242,8 +242,8 @@ class NexoraCoreTest {
         // Telegram: api setup + proxy (Iraq), never accessibility.
         assertEquals(listOf(Requirement.TELEGRAM_SETUP, Requirement.PROXY),
             RequirementGate.missingForConnect(ConnectorId.TELEGRAM, nothing))
-        // Instagram deferred by آرام's order.
-        assertEquals(listOf(Requirement.DEFERRED),
+        // Instagram: one-tap link required, no longer deferred.
+        assertEquals(listOf(Requirement.INSTAGRAM_LINK),
             RequirementGate.missingForConnect(ConnectorId.INSTAGRAM, nothing))
         assertEquals(listOf(Requirement.YOUTUBE_LINK),
             RequirementGate.missingForConnect(ConnectorId.YOUTUBE, nothing))
@@ -269,8 +269,11 @@ class NexoraCoreTest {
             RequirementGate.missingForAction(publish, nothing))
         val insta = TaskContract("t", "راسل", ConnectorId.INSTAGRAM,
             person = "فلان", action = AgentAction.MESSAGE)
-        assertEquals(listOf(Requirement.DEFERRED),
+        assertEquals(listOf(Requirement.INSTAGRAM_LINK),
             RequirementGate.missingForAction(insta, nothing))
+        val igReady = SetupState(brainReady = true, instagramLinked = true)
+        assertTrue(RequirementGate.missingForAction(insta, igReady).isEmpty())
+        assertTrue(RequirementGate.missingForConnect(ConnectorId.INSTAGRAM, igReady).isEmpty())
     }
 
     @Test fun failureNoticeShownOnce() {
@@ -289,7 +292,8 @@ class NexoraCoreTest {
             assertFalse("settings must not show $banned", visible.contains(banned))
         }
         assertTrue(SettingsCopy.fields.contains("ربط قناة يوتيوب"))
-        assertTrue(SettingsCopy.fields.contains("مفتاح العقل"))
+        assertTrue(SettingsCopy.fields.contains("مفتاح API"))
+        assertFalse(SettingsCopy.allVisible.any { it.contains("نقطة الاتصال") })
     }
 
     @Test fun compoundOrdersPerConnector() {
@@ -308,5 +312,15 @@ class NexoraCoreTest {
         assertTrue("$tg", tg is RouteDecision.Execute)
         assertEquals(ConnectorId.TELEGRAM, (tg as RouteDecision.Execute).contract.connector)
         assertEquals(AgentAction.MESSAGE, tg.contract.action)
+    }
+
+    @Test fun smartKeyDetectsProviderFromFormat() {
+        assertEquals("Anthropic Claude", SmartKey.candidatesFor("sk-ant-abc").first().provider)
+        assertEquals("Google Gemini", SmartKey.candidatesFor("AIzaSyExample").first().provider)
+        assertEquals("Groq", SmartKey.candidatesFor("gsk_example").first().provider)
+        assertEquals("OpenRouter", SmartKey.candidatesFor("sk-or-example").first().provider)
+        assertEquals("xAI Grok", SmartKey.candidatesFor("xai-example").first().provider)
+        // Unknown format still tries known providers, never invents success.
+        assertTrue(SmartKey.candidatesFor("whatever").isNotEmpty())
     }
 }

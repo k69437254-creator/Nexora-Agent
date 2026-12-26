@@ -83,7 +83,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -99,17 +105,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Bg = Color(0xFF09090F)
-private val Bg2 = Color(0xFF101018)
-private val Panel = Color(0xFF15151F)
-private val Panel2 = Color(0xFF1C1C28)
-private val Line = Color(0xFF2A2A38)
-private val Gold = Color(0xFFC9A86A)
-private val GoldBright = Color(0xFFE5C98C)
-private val Ivory = Color(0xFFF4EFE6)
-private val Muted = Color(0xFF9B97A8)
+private val Bg = Color(0xFF0D0A08)
+private val Bg2 = Color(0xFF17110C)
+private val Panel = Color(0xFF1B140F)
+private val Panel2 = Color(0xFF261B13)
+private val Line = Color(0xFF3D2C1E)
+private val Gold = Color(0xFFB08D57)
+private val GoldBright = Color(0xFFE0B87A)
+private val Ivory = Color(0xFFF2E9DA)
+private val Muted = Color(0xFFB3A58F)
 private val Green = Color(0xFF3ECF8E)
-private val Red = Color(0xFFFF5A5A)
+private val Red = Color(0xFFC0392B)
 
 private fun connectorColor(id: ConnectorId): Color = when (id) {
     ConnectorId.TELEGRAM -> Color(0xFF2AABEE)
@@ -121,7 +127,11 @@ private fun connectorColor(id: ConnectorId): Color = when (id) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        runCatching { AppState.loadHistory(this) }
+        // UI first: no permission request, foreground service, history or
+        // connector work may run before the first frame is on screen.
+        // Everything optional is deferred and guarded so a failure there
+        // can never take the process down before the interface appears.
+        runCatching { CrashLog.install(this) }
         val cairo = FontFamily(
             Font(R.font.cairo_regular, FontWeight.Normal),
             Font(R.font.cairo_bold, FontWeight.Bold),
@@ -146,23 +156,150 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // Deferred until after the first frame: history, notification
+        // permission and the always-on foreground service.
+        window.decorView.postDelayed({
+            runCatching { AppState.loadHistory(this) }
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+                }
+            }
+            runCatching {
+                AgentForegroundService.start(this, "EREN AGENT يعمل بالخلفية")
+            }
+        }, 900)
     }
 
 }
 
-/** VELMARA mark: champagne ring, ivory V, crown diamond. */
+/** Records the last uncaught crash on disk and shows it on a plain
+ *  Arabic error screen (no Compose) instead of a silent return to the
+ *  launcher. A timestamp guard prevents a crash loop. */
+object CrashLog {
+    @Volatile private var installed = false
+    fun install(ctx: android.content.Context) {
+        if (installed) return
+        installed = true
+        val appCtx = ctx.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            val shown = runCatching {
+                val dir = java.io.File(appCtx.filesDir, "nexora").apply { mkdirs() }
+                val stamp = java.io.File(dir, "crash-shown-at.txt")
+                val last = stamp.readText().trim().toLongOrNull() ?: 0L
+                java.io.File(dir, "crash.txt").writeText(
+                    android.util.Log.getStackTraceString(error))
+                if (System.currentTimeMillis() - last < 15_000L) return@runCatching false
+                stamp.writeText(System.currentTimeMillis().toString())
+                appCtx.startActivity(
+                    Intent(appCtx, CrashActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK))
+                true
+            }.getOrDefault(false)
+            if (!shown) previous?.uncaughtException(thread, error)
+            else android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+}
+
+/** Plain-Views error screen: visible even if Compose itself failed. */
+class CrashActivity : android.app.Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val trace = runCatching {
+            java.io.File(filesDir, "nexora/crash.txt").readText()
+        }.getOrDefault("")
+        val title = android.widget.TextView(this).apply {
+            text = "EREN AGENT — صار خطأ عند الفتح"
+            textSize = 22f
+            setTextColor(0xFFF2E9DA.toInt())
+            setPadding(48, 64, 48, 16)
+        }
+        val body = android.widget.TextView(this).apply {
+            text = "التطبيق ما انهار بصمت هالمرة. صوّر هاي الشاشة وأرسلها " +
+                "للمطوّر Aram Aoyal dev حتى يصلح السبب الحقيقي.\n\n" +
+                trace.take(6000)
+            textSize = 13f
+            setTextColor(0xFFB3A58F.toInt())
+            setPadding(48, 16, 48, 48)
+            setTextIsSelectable(true)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            setBackgroundColor(0xFF0D0A08.toInt())
+            addView(android.widget.LinearLayout(this@CrashActivity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                addView(title); addView(body)
+            })
+        }
+        setContentView(scroll)
+    }
+}
+
+/** EREN AGENT mark: آرام's own Eren photo, exactly as sent. */
 @Composable
 fun OrveaMark(size: Int = 44) {
-    Box(
-        Modifier.size(size.dp).clip(CircleShape)
-            .background(Brush.radialGradient(listOf(Panel2, Bg2)))
+    Image(
+        painter = painterResource(R.drawable.eren_icon),
+        contentDescription = "EREN AGENT",
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.size(size.dp).clip(CircleShape)
             .border(1.2.dp, Gold, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text("V", color = Ivory, fontSize = (size * 0.52f).sp, fontWeight = FontWeight.Black)
-        Box(
-            Modifier.align(Alignment.TopCenter).padding(top = 3.dp)
-                .size(5.dp).clip(RoundedCornerShape(1.dp)).background(GoldBright)
+    )
+}
+
+/** Attack-on-Titan-inspired atmosphere: stone walls, fog and embers.
+ *  Original drawing only — no protected anime assets. */
+@Composable
+fun TitanAtmosphere() {
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width; val h = size.height
+        // Fog bands low over the wall.
+        for (i in 0..4) {
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    listOf(Color.Transparent, Color(0xFF8A7A63).copy(alpha = 0.05f + i * 0.012f),
+                        Color.Transparent)),
+                topLeft = Offset(0f, h * (0.62f + i * 0.07f)),
+                size = androidx.compose.ui.geometry.Size(w, h * 0.09f),
+            )
+        }
+        // Wall silhouette at the bottom: stone blocks.
+        val wallTop = h * 0.90f
+        drawRect(Color(0xFF120D09), Offset(0f, wallTop),
+            androidx.compose.ui.geometry.Size(w, h - wallTop))
+        val blockW = w / 7f; val blockH = (h - wallTop) / 3f
+        for (row in 0..2) {
+            for (col in 0..7) {
+                val x = col * blockW + if (row % 2 == 0) 0f else -blockW / 2f
+                drawRect(
+                    Color(0xFF2A1E14).copy(alpha = 0.55f),
+                    Offset(x + 2f, wallTop + row * blockH + 2f),
+                    androidx.compose.ui.geometry.Size(blockW - 4f, blockH - 4f),
+                )
+            }
+        }
+        // Rising embers, deterministic positions.
+        val rnd = kotlin.random.Random(104)
+        repeat(46) {
+            val x = rnd.nextFloat() * w
+            val y = rnd.nextFloat() * h
+            val r = 1f + rnd.nextFloat() * 2.4f
+            drawCircle(
+                if (it % 5 == 0) Color(0xFFC0392B).copy(alpha = 0.5f)
+                else GoldBright.copy(alpha = 0.28f + rnd.nextFloat() * 0.3f),
+                radius = r, center = Offset(x, y),
+            )
+        }
+        // Blood-dark vignette from the top.
+        drawRect(
+            brush = Brush.verticalGradient(
+                listOf(Color(0xFF2B0E0A).copy(alpha = 0.55f), Color.Transparent)),
+            size = androidx.compose.ui.geometry.Size(w, h * 0.34f),
         )
     }
 }
@@ -183,10 +320,12 @@ fun OrveaApp() {
     }
     BackHandler(enabled = !nav.atRoot) { nav = nav.back() }
 
-    Column(
+    Box(
         Modifier.fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Bg2, Bg, Bg)))
+            .background(Brush.verticalGradient(listOf(Color(0xFF1E130C), Bg2, Bg)))
     ) {
+        TitanAtmosphere()
+    Column(Modifier.fillMaxSize()) {
         Header(
             screen = nav.screen,
             labels = connectors.values
@@ -226,6 +365,7 @@ fun OrveaApp() {
             )
         }
         BottomBar(nav.screen) { nav = nav.navigate(it) }
+    }
     }
 }
 
@@ -359,14 +499,24 @@ fun SetupBanner(onOpenSettings: () -> Unit) {
 @Composable
 fun SetupChecklist(onOpenSettings: () -> Unit) {
     val ctx = LocalContext.current
-    val brainReady = SecretStore.brainReady(ctx)
-    val telegramReady = SecretStore.telegramReady(ctx) && SecretStore.proxyConfigured(ctx)
+    // Secret reads are guarded and computed once: a keystore hiccup
+    // during first composition must never crash the launch screen.
+    val brainReady = remember { runCatching { SecretStore.brainReady(ctx) }.getOrDefault(false) }
+    val telegramReady = remember {
+        runCatching {
+            when (SecretStore.telegramMode(ctx)) {
+                TelegramMode.BOT -> SecretStore.botReady(ctx)
+                TelegramMode.PERSONAL ->
+                    SecretStore.telegramReady(ctx) && SecretStore.proxyConfigured(ctx)
+            }
+        }.getOrDefault(false)
+    }
     if (brainReady && telegramReady) return
     PanelCard {
         Text("الإعداد", color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black)
         Spacer(Modifier.height(14.dp))
         SetupStep("مفتاح العقل", brainReady)
-        SetupStep("تيليغرام والبروكسي", telegramReady)
+        SetupStep(if (runCatching { SecretStore.telegramMode(ctx) }.getOrDefault(TelegramMode.BOT) == TelegramMode.BOT) "بوت تيليغرام" else "تيليغرام والبروكسي", telegramReady)
         Spacer(Modifier.height(14.dp))
         GoldButton("إكمال الإعداد") { onOpenSettings() }
     }
@@ -391,6 +541,93 @@ fun SetupStep(label: String, done: Boolean, optional: Boolean = false) {
         Text(label, color = if (done) Muted else Ivory, fontSize = 14.sp,
             fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
         if (optional && !done) Text("اختياري", color = Muted, fontSize = 12.sp)
+    }
+}
+
+
+/** Real connector logos, drawn as their recognisable brand marks. */
+@Composable
+fun ConnectorLogo(id: ConnectorId, size: Int = 54) {
+    Canvas(Modifier.size(size.dp)) {
+        val w = this.size.width; val h = this.size.height
+        fun p(x: Float, y: Float) = Offset(w * x, h * y)
+        when (id) {
+            ConnectorId.TELEGRAM -> {
+                drawCircle(Color(0xFF2AABEE), radius = w / 2f, center = center)
+                val plane = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.78f, h * 0.24f)
+                    lineTo(w * 0.24f, h * 0.47f)
+                    lineTo(w * 0.40f, h * 0.55f)
+                    lineTo(w * 0.44f, h * 0.74f)
+                    lineTo(w * 0.55f, h * 0.60f)
+                    lineTo(w * 0.70f, h * 0.71f)
+                    close()
+                }
+                drawPath(plane, Color.White)
+            }
+            ConnectorId.WHATSAPP -> {
+                drawCircle(Color(0xFF25D366), radius = w / 2f, center = center)
+                drawCircle(Color.White, radius = w * 0.30f, center = p(0.50f, 0.47f),
+                    style = Stroke(width = w * 0.075f))
+                val tail = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.30f, h * 0.68f)
+                    lineTo(w * 0.24f, h * 0.82f)
+                    lineTo(w * 0.42f, h * 0.74f)
+                    close()
+                }
+                drawPath(tail, Color.White)
+                // handset
+                drawCircle(Color.White, radius = w * 0.055f, center = p(0.40f, 0.40f))
+                drawCircle(Color.White, radius = w * 0.055f, center = p(0.60f, 0.56f))
+                drawLine(Color.White, p(0.40f, 0.40f), p(0.60f, 0.56f),
+                    strokeWidth = w * 0.07f)
+            }
+            ConnectorId.INSTAGRAM -> {
+                drawCircle(
+                    brush = Brush.linearGradient(
+                        listOf(Color(0xFFFEDA75), Color(0xFFFA7E1E),
+                            Color(0xFFD62976), Color(0xFF962FBF), Color(0xFF4F5BD5))),
+                    radius = w / 2f, center = center)
+                drawRoundRect(
+                    Color.White, topLeft = p(0.26f, 0.26f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.48f, h * 0.48f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.14f),
+                    style = Stroke(width = w * 0.065f))
+                drawCircle(Color.White, radius = w * 0.13f, center = center,
+                    style = Stroke(width = w * 0.065f))
+                drawCircle(Color.White, radius = w * 0.045f, center = p(0.66f, 0.34f))
+            }
+            ConnectorId.YOUTUBE -> {
+                drawCircle(Color.White, radius = w / 2f, center = center)
+                drawRoundRect(
+                    Color(0xFFFF0033), topLeft = p(0.16f, 0.28f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.68f, h * 0.44f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.12f))
+                val tri = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.43f, h * 0.39f)
+                    lineTo(w * 0.43f, h * 0.61f)
+                    lineTo(w * 0.62f, h * 0.50f)
+                    close()
+                }
+                drawPath(tri, Color.White)
+            }
+        }
+    }
+}
+
+/** آرام's Eren background (writing removed), dimmed for readability. */
+@Composable
+fun ErenBackground() {
+    Box(Modifier.fillMaxSize()) {
+        Image(
+            painter = painterResource(R.drawable.eren_background),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(
+                Bg.copy(alpha = 0.72f), Bg.copy(alpha = 0.55f), Bg.copy(alpha = 0.85f)))))
     }
 }
 
@@ -424,20 +661,12 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                     .clickable {
                         AppState.selected.value = listOf(id)
                         AgentEngine.connect(ctx, id)
-                        if (id != ConnectorId.INSTAGRAM) onOpenControl()
+                        onOpenControl()
                     }
                     .padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    Modifier.size(54.dp).clip(CircleShape)
-                        .background(connectorColor(id).copy(alpha = 0.16f))
-                        .border(1.dp, connectorColor(id).copy(alpha = 0.6f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(id.displayName.take(1), color = connectorColor(id),
-                        fontSize = 24.sp, fontWeight = FontWeight.Black)
-                }
+                ConnectorLogo(id, 54)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(id.displayName, color = Ivory, fontSize = 18.sp, fontWeight = FontWeight.Black)
@@ -451,8 +680,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                         ConnectorPhase.CONNECTED -> "Connected"
                         ConnectorPhase.CONNECTING -> "Connecting"
                         ConnectorPhase.FAILED -> "حاول مجدداً"
-                        ConnectorPhase.DISCONNECTED ->
-                            if (id == ConnectorId.INSTAGRAM) "قريباً" else "اتصال"
+                        ConnectorPhase.DISCONNECTED -> "اتصال"
                     },
                     when (state.phase) {
                         ConnectorPhase.CONNECTED -> Green
@@ -466,7 +694,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
         }
         item {
             GhostButton("تحديد الكل") {
-                AppState.selected.value = ConnectorId.entries.filter { it != ConnectorId.INSTAGRAM }
+                AppState.selected.value = ConnectorId.entries.toList()
                 AppState.addMessage(ctx, false, "حددت الحسابات. اكتب أمرك.")
                 onOpenControl()
             }
@@ -507,6 +735,8 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
     }
 
+    Box(Modifier.fillMaxSize()) {
+        ErenBackground()
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.padding(horizontal = 20.dp)) { SetupBanner(onOpenSettings) }
         if (active != null) {
@@ -583,6 +813,7 @@ fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
                 }
             },
         )
+    }
     }
 }
 
@@ -791,6 +1022,7 @@ fun LiveScreen() {
     val result by AppState.youtubeResult.collectAsState()
     val messages by AppState.messages.collectAsState()
     var command by remember { mutableStateOf("") }
+    var directReply by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(stream.streaming) {
@@ -806,6 +1038,8 @@ fun LiveScreen() {
     val liveMessages by AppState.liveMessages.collectAsState()
     val liveChats by AppState.liveChats.collectAsState()
 
+    Box(Modifier.fillMaxSize()) {
+        ErenBackground()
     Column(Modifier.fillMaxSize()) {
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState())
@@ -846,8 +1080,11 @@ fun LiveScreen() {
                     Text("${stream.progressPercent}٪", color = Muted, fontSize = 12.sp)
                 }
                 Spacer(Modifier.height(12.dp))
-                if (stream.lines.isEmpty()) {
-                    Text("يبدأ البث مع أول أمر.", color = Muted, fontSize = 14.sp)
+                if (stream.lines.isEmpty() || !stream.streaming) {
+                    Text(
+                        if (stream.streaming) "أعمل الآن…"
+                        else "لا عمل فعلي الآن، فلا بث. من يبدأ الوكيل شغلاً حقيقياً يظهر هنا لحظة بلحظة.",
+                        color = Muted, fontSize = 14.sp)
                 } else {
                     stream.lines.forEach { line ->
                         Text(line, color = Ivory, fontSize = 14.sp, lineHeight = 21.sp,
@@ -914,19 +1151,37 @@ fun LiveScreen() {
                     }
                 }
             }
-            if (liveChat == null && liveChats.isNotEmpty()) {
+            if (liveChats.isNotEmpty()) {
                 PanelCard {
-                    Text("المحادثات", color = Ivory, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                    Text("محادثات البوت والحساب", color = Ivory,
+                        fontWeight = FontWeight.Black, fontSize = 16.sp)
+                    Text("اضغط أي محادثة لمراقبتها والرد منها.",
+                        color = Muted, fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
-                    liveChats.take(12).forEach { chat ->
+                    liveChats.take(20).forEach { chat ->
                         Row(
-                            Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                .background(if (liveChat?.id == chat.id) Panel2 else Color.Transparent)
+                                .border(1.dp,
+                                    if (liveChat?.id == chat.id) Gold else Line,
+                                    RoundedCornerShape(14.dp))
+                                .clickable { AgentEngine.openLiveChat(ctx, chat) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(chat.title, color = Ivory, fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            Column(Modifier.weight(1f)) {
+                                Text(chat.title +
+                                    if (chat.username.isNotBlank()) "  @${chat.username}" else "",
+                                    color = Ivory, fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold)
+                                if (chat.lastMessage.isNotBlank()) {
+                                    Text(chat.lastMessage, color = Muted, fontSize = 12.sp,
+                                        maxLines = 1)
+                                }
+                            }
                             if (chat.unread > 0) StatusPill("${chat.unread}", Green)
                         }
+                        Spacer(Modifier.height(6.dp))
                     }
                 }
             }
@@ -946,18 +1201,41 @@ fun LiveScreen() {
                 GhostButton("توقف", Red) { AgentEngine.stopAll(ctx, "") }
             }
         }
+        if (liveChat != null) {
+            Row(
+                Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StatusPill(
+                    if (directReply) "رد مباشر إلى ${liveChat?.title}" else "أوامر للوكيل",
+                    if (directReply) Green else GoldBright,
+                )
+                Text(
+                    if (directReply) "بدّل لأوامر الوكيل" else "بدّل لرد مباشر",
+                    color = GoldBright, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { directReply = !directReply }
+                        .padding(vertical = 4.dp),
+                )
+            }
+        }
         Composer(
             value = command,
-            placeholder = "أمر، تصحيح، أو توقف…",
+            placeholder = if (directReply && liveChat != null)
+                "رسالتك إلى ${liveChat?.title}…" else "أمر، تصحيح، أو توقف…",
             onValueChange = { command = it },
             onSend = {
                 val text = command.trim()
                 if (text.isNotEmpty()) {
                     command = ""
-                    scope.launch { handleOrder(ctx, text) }
+                    if (directReply && liveChat != null && !IntentRouter.isStop(text)) {
+                        AgentEngine.sendToLiveChat(ctx, text)
+                    } else {
+                        scope.launch { handleOrder(ctx, text) }
+                    }
                 }
             },
         )
+    }
     }
 }
 
@@ -1036,6 +1314,11 @@ fun SettingsScreen() {
     var proxyUser by remember { mutableStateOf(SecretStore.socksUser(ctx)) }
     var proxyPass by remember { mutableStateOf(SecretStore.socksPass(ctx)) }
     var proxySecret by remember { mutableStateOf(SecretStore.proxySecret(ctx)) }
+    var tgMode by remember { mutableStateOf(SecretStore.telegramMode(ctx)) }
+    var botToken by remember { mutableStateOf(SecretStore.botToken(ctx)) }
+    val botIdentity by AppState.botIdentity.collectAsState()
+    val botPhotoPath by AppState.botPhotoPath.collectAsState()
+    val clipboard = LocalClipboardManager.current
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -1054,9 +1337,8 @@ fun SettingsScreen() {
     val waLogin = loginStates[ConnectorId.WHATSAPP]
 
     fun saveAll() {
-        SecretStore.put(ctx, "azure_endpoint", endpoint.trim())
-        SecretStore.put(ctx, "azure_key", apiKey.trim())
-        SecretStore.put(ctx, "azure_model", model.trim().ifBlank { "DeepSeek-V4-Pro" })
+        // Brain key/endpoint/model are managed by SmartKey detection only;
+        // saveAll never overwrites a detected working configuration.
         SecretStore.put(ctx, "telegram_api_id", tgApiId.trim())
         SecretStore.put(ctx, "telegram_api_hash", tgApiHash.trim())
         SecretStore.put(ctx, "proxy_type", proxyKind.name)
@@ -1065,6 +1347,8 @@ fun SettingsScreen() {
         SecretStore.put(ctx, "socks_user", proxyUser.trim())
         SecretStore.put(ctx, "socks_pass", proxyPass)
         SecretStore.put(ctx, "proxy_secret", proxySecret.trim())
+        SecretStore.put(ctx, "telegram_mode", tgMode.name)
+        SecretStore.put(ctx, "telegram_bot_token", botToken.trim())
     }
 
     Column(
@@ -1076,33 +1360,112 @@ fun SettingsScreen() {
 
         PanelCard {
             SectionTitle("العقل", SecretStore.brainReady(ctx))
-            Spacer(Modifier.height(12.dp))
-            OrveaField("مفتاح العقل", apiKey, password = true) { apiKey = it }
+            Spacer(Modifier.height(8.dp))
             Text(
-                "إعدادات متقدمة", color = GoldBright, fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.clickable { advancedOpen = !advancedOpen }
-                    .padding(vertical = 8.dp),
+                "ألصق مفتاح API فقط، وأنا أكتشف المزوّد والنموذج وأتصل تلقائياً.",
+                color = Muted, fontSize = 13.sp, lineHeight = 19.sp,
             )
-            if (advancedOpen) {
-                OrveaField("نقطة الاتصال", endpoint) { endpoint = it }
-                OrveaField("النموذج", model) { model = it }
+            Spacer(Modifier.height(8.dp))
+            OrveaField("مفتاح API", apiKey, password = true) { apiKey = it }
+            val detected = SecretStore.brainProvider(ctx)
+            if (detected.isNotBlank() && SecretStore.brainReady(ctx)) {
+                Text("متصل — $detected • ${SecretStore.model(ctx)}",
+                    color = Green, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                GoldButton("حفظ") { saveAll(); status = "تم الحفظ." }
-                GhostButton("اختبار") {
-                    saveAll(); status = "جارٍ الاختبار…"
-                    scope.launch {
-                        status = BrainClient.testConnection(ctx)
-                            .getOrElse { "تعذر الاتصال. تحقق من المفتاح." }
-                    }
+            GoldButton("حفظ واتصال") {
+                status = "جارٍ اكتشاف المفتاح والاتصال…"
+                scope.launch {
+                    status = SmartKey.detectAndSave(ctx, apiKey)
+                        .getOrElse { it.message ?: "تعذر الاتصال بهذا المفتاح." }
                 }
             }
         }
 
         PanelCard {
             SectionTitle("تيليغرام", tgLogin?.stage == LoginStage.READY)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TelegramMode.entries.forEach { mode ->
+                    Box(
+                        Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                            .background(if (tgMode == mode) Panel2 else Color.Transparent)
+                            .border(1.dp, if (tgMode == mode) Gold else Line,
+                                RoundedCornerShape(16.dp))
+                            .clickable { tgMode = mode; saveAll() }
+                            .padding(horizontal = 12.dp, vertical = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(mode.arabic, color = if (tgMode == mode) GoldBright else Ivory,
+                            fontSize = 15.sp, fontWeight = FontWeight.Black)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "التبديل بينهما ما يحذف بيانات الثاني.",
+                color = Muted, fontSize = 12.sp,
+            )
+            if (tgMode == TelegramMode.BOT) {
+                Spacer(Modifier.height(10.dp))
+                val identityLabel = botIdentity.ifBlank {
+                    val n = SecretStore.botName(ctx); val u = SecretStore.botUsername(ctx)
+                    if (n.isBlank()) "" else if (u.isBlank()) n else "$n (@$u)"
+                }
+                if (identityLabel.isNotBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val bmp = remember(botPhotoPath) {
+                            if (botPhotoPath.isBlank()) null else runCatching {
+                                android.graphics.BitmapFactory.decodeFile(botPhotoPath)
+                            }.getOrNull()
+                        }
+                        if (bmp != null) {
+                            Image(bmp.asImageBitmap(), contentDescription = "صورة البوت",
+                                modifier = Modifier.size(46.dp).clip(CircleShape)
+                                    .border(1.dp, Gold, CircleShape))
+                            Spacer(Modifier.width(10.dp))
+                        }
+                        Column {
+                            Text(identityLabel, color = Green, fontSize = 15.sp,
+                                fontWeight = FontWeight.Black)
+                            Text("يظهر بهذا الاسم والصورة داخل تيليغرام، ومحادثاته بغرفة المراقبة.",
+                                color = Muted, fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                Text("إنشاء البوت مرة واحدة:", color = Ivory, fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold)
+                Text(
+                    "١) افتح @BotFather بتيليغرام  ٢) أرسل /newbot  " +
+                        "٣) سمّه واختر @username  ٤) ألصق التوكن هنا فقط.",
+                    color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GhostButton("نسخ الاسم EREN AGENT") {
+                        clipboard.setText(AnnotatedString("EREN AGENT"))
+                        status = "نُسخ الاسم."
+                    }
+                    GhostButton("نسخ eren_agent_bot") {
+                        clipboard.setText(AnnotatedString("eren_agent_bot"))
+                        status = "نُسخ اسم المستخدم المقترح."
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OrveaField("توكن البوت", botToken, password = true) { botToken = it }
+                Text(TelegramBotLimits.NO_PERSONAL, color = Muted, fontSize = 12.sp,
+                    lineHeight = 18.sp)
+                Text(TelegramBotLimits.NOT_STARTED, color = Muted, fontSize = 12.sp,
+                    lineHeight = 18.sp)
+                Text(TelegramBotLimits.MTPROTO_NOTE, color = Muted, fontSize = 12.sp,
+                    lineHeight = 18.sp)
+                Spacer(Modifier.height(10.dp))
+                GoldButton("حفظ واتصال البوت") {
+                    saveAll(); status = "جارٍ التحقق من البوت…"
+                    AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
+                }
+            } else {
             Spacer(Modifier.height(6.dp))
             Text(
                 tgLogin?.detail?.ifBlank { null }
@@ -1148,6 +1511,7 @@ fun SettingsScreen() {
                     saveAll(); status = "تم الحفظ."
                     AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
                 }
+            }
             }
         }
 
@@ -1238,6 +1602,55 @@ fun SettingsScreen() {
             }
         }
 
+        PanelCard {
+            SectionTitle("إنستغرام", SecretStore.instagramReady(ctx))
+            Spacer(Modifier.height(6.dp))
+            var igStatus by remember { mutableStateOf("") }
+            Text(
+                if (SecretStore.instagramReady(ctx))
+                    "مربوط: @${SecretStore.get(ctx, "instagram_username")}"
+                else "الحساب غير مربوط.",
+                color = if (SecretStore.instagramReady(ctx)) Green else Muted,
+                fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(12.dp))
+            if (!SecretStore.instagramReady(ctx)) {
+                Button(
+                    onClick = {
+                        InstagramOAuth.beginAuth(ctx)
+                            .onSuccess { ctx.startActivity(it) }
+                            .onFailure { igStatus = it.message ?: "تعذر بدء الربط." }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD62976)),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text("ربط إنستغرام", color = Color.White, fontWeight = FontWeight.Black)
+                }
+                if (igStatus.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(igStatus, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+                }
+            }
+        }
+
+        PanelCard {
+            SectionTitle("العمل بالخلفية", true)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "الوكيل شغال بالخلفية دائماً، والإشعارات للأحداث الحقيقية فقط. " +
+                    "الإغلاق القسري من إعدادات الهاتف يوقفه حتى تفتحه من جديد.",
+                color = Muted, fontSize = 13.sp, lineHeight = 19.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            GhostButton("استثناء من توفير البطارية") {
+                runCatching {
+                    ctx.startActivity(Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + ctx.packageName)))
+                }
+            }
+        }
+
         if (status.isNotBlank()) Text(status, color = GoldBright, fontSize = 14.sp)
         val versionName = remember {
             runCatching {
@@ -1247,10 +1660,16 @@ fun SettingsScreen() {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OrveaMark(30)
             Spacer(Modifier.width(10.dp))
-            Text(
-                "${AppIdentity.NAME} $versionName",
-                color = Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-            )
+            Column {
+                Text(
+                    "${AppIdentity.NAME} $versionName",
+                    color = Ivory, fontSize = 14.sp, fontWeight = FontWeight.Black,
+                )
+                Text(
+                    "Aram Aoyal dev",
+                    color = GoldBright, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                )
+            }
         }
         Spacer(Modifier.height(10.dp))
     }

@@ -5,9 +5,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
 /**
- * Background protocol layer (VELMARA 2.0). آرام's fixed condition:
+ * Background protocol layer (EREN AGENT 2.0). آرام's fixed condition:
  * «ممنوع ينقلني للتطبيق» — the agent works through the service protocol
- * inside VELMARA itself. No Accessibility control, no launching the real
+ * inside EREN AGENT itself. No Accessibility control, no launching the real
  * app, no WebView session. Connected is claimed only from protocol
  * evidence (authorization state + own account), and a sent message only
  * from its real protocol message id.
@@ -116,7 +116,7 @@ class ConversationExecutor(
         val login = client.loginState()
         if (login.stage != LoginStage.READY) {
             return Outcome(false, failure = login.detail.ifBlank {
-                "${contract.connector.displayName} غير مسجل الدخول داخل VELMARA بعد." })
+                "${contract.connector.displayName} غير مسجل الدخول داخل EREN AGENT بعد." })
         }
         onStep("أبحث عن محادثة ${contract.person} داخل ${contract.connector.displayName}…")
         val chat = resolveChat(contract).getOrElse {
@@ -128,7 +128,7 @@ class ConversationExecutor(
             return Outcome(false, chat, failure =
                 "المحادثة المفتوحة (${chat.title}) ليست محادثة ${contract.person}. توقفت ولم أرسل.")
         }
-        onStep("فتحت محادثة ${chat.title} داخل VELMARA.")
+        onStep("فتحت محادثة ${chat.title} داخل EREN AGENT.")
         val history = client.history(chat.id).getOrElse { emptyList() }
         onSurface(chat, history)
         val sent = mutableListOf<String>()

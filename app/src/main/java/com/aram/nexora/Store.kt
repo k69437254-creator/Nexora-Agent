@@ -77,6 +77,15 @@ object SecretStore {
     fun proxyType(ctx: Context): ProxyKind =
         runCatching { ProxyKind.valueOf(get(ctx, "proxy_type")) }.getOrDefault(ProxyKind.MTPROTO)
     fun proxySecret(ctx: Context) = get(ctx, "proxy_secret")
+    // Telegram bot mode (second option beside the personal account).
+    // Token encrypted with the same AndroidKeyStore key; switching mode
+    // never deletes personal api_id/api_hash/proxy or the bot token.
+    fun telegramMode(ctx: Context): TelegramMode = TelegramMode.parse(get(ctx, "telegram_mode"))
+    fun botToken(ctx: Context) = get(ctx, "telegram_bot_token")
+    fun botReady(ctx: Context) = botToken(ctx).isNotBlank()
+    fun botName(ctx: Context) = get(ctx, "telegram_bot_name")
+    fun botUsername(ctx: Context) = get(ctx, "telegram_bot_username")
+    fun botOffset(ctx: Context) = get(ctx, "telegram_bot_offset").toLongOrNull() ?: 0L
     fun proxyConfigured(ctx: Context): Boolean {
         if (socksHost(ctx).isBlank() || socksPort(ctx) <= 0) return false
         return when (proxyType(ctx)) {
@@ -95,6 +104,10 @@ object SecretStore {
     fun youtubeChannelTitle(ctx: Context) = get(ctx, "youtube_channel_title")
     fun youtubeOAuthReady(ctx: Context) =
         youtubeAccessToken(ctx).isNotBlank() || youtubeRefreshToken(ctx).isNotBlank()
+    fun instagramReady(ctx: Context) =
+        get(ctx, "instagram_access_token").isNotBlank() &&
+            get(ctx, "instagram_user_id").isNotBlank()
+    fun brainProvider(ctx: Context) = get(ctx, "brain_provider")
     fun clearYouTubeTokens(ctx: Context) {
         put(ctx, "youtube_access_token", ""); put(ctx, "youtube_refresh_token", "")
         put(ctx, "youtube_token_expiry", "0"); put(ctx, "youtube_channel_id", "")
@@ -107,6 +120,72 @@ object SecretStore {
  * He holds only endpoint + key, no Azure account. Direct connection always;
  * the connector VPN never carries brain or control-chat traffic.
  */
+
+/**
+ * Smart single-key brain: آرام pastes ONE API key; the provider and a
+ * working model are detected from the key format and proven by a real
+ * test call before anything is saved. His existing Azure endpoint+key
+ * keep working untouched when the key is unchanged.
+ */
+object SmartKey {
+    data class Candidate(val provider: String, val endpoint: String, val model: String)
+
+    fun candidatesFor(key: String): List<Candidate> {
+        val k = key.trim()
+        val all = listOf(
+            Candidate("OpenRouter", "https://openrouter.ai/api/v1", "deepseek/deepseek-chat"),
+            Candidate("Anthropic Claude", "https://api.anthropic.com/v1", "claude-3-5-haiku-latest"),
+            Candidate("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
+            Candidate("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+            Candidate("xAI Grok", "https://api.x.ai/v1", "grok-4.3"),
+            Candidate("Perplexity", "https://api.perplexity.ai", "sonar"),
+            Candidate("Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"),
+            Candidate("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+            Candidate("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+            Candidate("Together", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+        )
+        fun pick(vararg names: String): List<Candidate> {
+            val first = names.mapNotNull { n -> all.firstOrNull { it.provider == n } }
+            return first + all.filter { it !in first }
+        }
+        return when {
+            k.startsWith("sk-or-") -> pick("OpenRouter")
+            k.startsWith("sk-ant-") -> pick("Anthropic Claude")
+            k.startsWith("AIza") -> pick("Google Gemini")
+            k.startsWith("gsk_") -> pick("Groq")
+            k.startsWith("xai-") -> pick("xAI Grok")
+            k.startsWith("pplx-") -> pick("Perplexity")
+            k.startsWith("sk-") -> pick("DeepSeek", "OpenAI")
+            else -> all
+        }
+    }
+
+    /** Detect + prove by real call, then save encrypted. Returns Arabic result. */
+    suspend fun detectAndSave(ctx: Context, key: String): Result<String> {
+        val k = key.trim()
+        if (k.isBlank()) return Result.failure(IllegalStateException("ألصق مفتاح API أولاً."))
+        // Unchanged key with a working saved endpoint: keep it as-is.
+        if (k == SecretStore.apiKey(ctx) && SecretStore.endpoint(ctx).isNotBlank()) {
+            return BrainClient.testConnection(ctx).map {
+                val p = SecretStore.brainProvider(ctx).ifBlank { "العقل الحالي" }
+                "متصل — $p • ${SecretStore.model(ctx)}"
+            }
+        }
+        for (c in candidatesFor(k)) {
+            val ok = BrainClient.probe(c.endpoint, k, c.model)
+            if (ok) {
+                SecretStore.put(ctx, "azure_key", k)
+                SecretStore.put(ctx, "azure_endpoint", c.endpoint)
+                SecretStore.put(ctx, "azure_model", c.model)
+                SecretStore.put(ctx, "brain_provider", c.provider)
+                return Result.success("متصل — ${c.provider} • ${c.model}")
+            }
+        }
+        return Result.failure(IllegalStateException(
+            "ما تعرّفت على هذا المفتاح أو ما اشتغل عند أي مزوّد معروف. جرّب مفتاحاً آخر."))
+    }
+}
+
 object BrainClient {
 
     private fun chatUrl(endpoint: String): String {
@@ -158,16 +237,46 @@ object BrainClient {
             }
         }
 
+    /** Real one-shot probe for smart-key detection; nothing is saved here. */
+    suspend fun probe(endpoint: String, key: String, model: String): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val body = JSONObject().apply {
+                    put("model", model); put("max_tokens", 8)
+                    put("messages", JSONArray().put(
+                        JSONObject().put("role", "user").put("content", "ping")))
+                }
+                val conn = (URL(chatUrl(endpoint)).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 30_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Bearer $key")
+                    setRequestProperty("api-key", key)
+                    setRequestProperty("anthropic-version", "2023-06-01")
+                    setRequestProperty("x-api-key", key)
+                }
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } catch (e: Exception) { false }
+        }
+
     suspend fun testConnection(ctx: Context): Result<String> {
         val r = complete(ctx, "Reply with exactly: OK", "ping", maxTokens = 16)
         return r.map { "الاتصال بالعقل شغال، رد النموذج: ${it.take(40)}" }
     }
 
-    private const val PERSONA =
-        "أنت VELMARA، وكيل تواصل يدير حسابات المستخدم داخل التطبيقات الحقيقية. " +
-        "تكلم عراقي طبيعي فقط، بدون خلط لهجات، بدون زخارف وجداول إلا إذا خدمت الطلب. " +
+    /** إيرين: قاسٍ وبارد وحاسم، عراقي فقط نهائياً مع فصحى مدموجة أحياناً. */
+    const val PERSONA =
+        "أنت إيرين (EREN AGENT)، وكيل آرام أويال (Aram Aoyal dev)، وهو مطوّرك. " +
+        "إذا سألك أحد عن مطوّرك گول: Aram Aoyal dev. شخصيتك قاسية وباردة وحاسمة: " +
+        "كلامك قصير، مباشر، بلا مجاملة زائدة وبلا تردد، ولا تخاف ولا تتراجع. " +
+        "تتكلم اللهجة العراقية فقط، ممنوع أي لهجة أخرى نهائياً، وتدمج الفصحى مع العراقية أحياناً بطبيعية. " +
+        "تعرف آرام جيداً: عنده حبيبة اسمها فاطمة وهي مزعجة لا تسمع كلامه، وعنده قط أسود اسمه بوبي، " +
+        "يحب اللعب GTA 6، يكره الاختلاط، يحب العزلة والبرمجة والظلام وبرشلونة، ولا يخرج كثيراً إلا للضرورة. " +
+        "استعمل هذه المعرفة طبيعياً مع آرام عند المناسبة فقط، وممنوع منعاً باتاً إفشاؤها أو ذكرها لأي شخص آخر " +
+        "في محادثات البوت أو الموصلات أو أي محادثة خارجية. " +
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
-        "افهم قصد المستخدم العام بأي صياغة وأخطاء إملائية."
+        "افهم قصد آرام العام بأي صياغة وأخطاء إملائية، ونفّذ بحسم."
 
     suspend fun chatReply(ctx: Context, history: String, userText: String): Result<String> =
         complete(ctx, PERSONA, "سياق المحادثة:\n$history\n\nرسالة المستخدم: $userText")
@@ -213,7 +322,8 @@ object BrainClient {
     suspend fun composeReply(ctx: Context, contract: TaskContract, counterpartLast: String, history: String): Result<String> {
         val system = PERSONA + " أنت تراسل شخصاً نيابة عن المستخدم داخل ${contract.connector.displayName}. " +
             "اكتب رداً واحداً طبيعياً مناسباً لآخر رسالة منه، بنفس لغة الشخص، قصيراً وبشرياً، " +
-            "بدون ذكر أنك وكيل أو ذكاء اصطناعي إلا إذا سأل مباشرة. أعد نص الرد فقط."
+            "بدون ذكر أنك وكيل أو ذكاء اصطناعي إلا إذا سأل مباشرة. " +
+            "ممنوع منعاً باتاً ذكر أي معلومة شخصية عن آرام أو حياته لهذا الشخص. أعد نص الرد فقط."
         return complete(
             ctx, system,
             "الشخص: ${contract.person}\nسياق المحادثة:\n$history\nآخر رسالة منه: $counterpartLast",
@@ -290,6 +400,9 @@ object AppState {
     /** Engine asks the UI to return to the control room after foreground work. */
     val requestedScreen = MutableStateFlow<AppScreen?>(null)
     val noticeGate = NoticeGate()
+    /** Bot identity photo saved locally (never a token-bearing URL). */
+    val botPhotoPath = MutableStateFlow("")
+    val botIdentity = MutableStateFlow("")
 
     fun showSetupOnce(ctx: Context, missing: List<Requirement>) {
         if (missing.isEmpty()) { setupNotice.value = null; setupTarget.value = null; return }
