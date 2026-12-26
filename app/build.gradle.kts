@@ -66,7 +66,7 @@ dependencies {
     // Embedded Tor client (Guardian Project, BSD-3): ships libtor.so,
     // run locally as a subprocess exposing SOCKS5 on 127.0.0.1 for the
     // Telegram bot. No external proxy, no step from آرام.
-    implementation("info.guardianproject:tor-android:0.4.9.18.1")
+    implementation("info.guardianproject:tor-android:0.4.8.16")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
