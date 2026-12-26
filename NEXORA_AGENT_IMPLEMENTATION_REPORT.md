@@ -675,3 +675,9 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   context; the repeated connector-state dump and «هذا كلام، لا أمر
   تنفيذ» template are deleted. Orders still execute; talk never does.
   Scenario test: هلا/تلجرام/منو انت/المطور/من قام بتطويرك.
+
+## EREN AGENT 2.2.9 — automatic SOCKS5 for the bot (2026-12-27)
+- آرام: «ابنِ جلب SOCKS5 تلقائياً داخل التطبيق» + «بس لازم هو يشتغل لوحده» + «بدون ما اضغط خيارات ثانية بس اخلي التوكن وهو يتصل تلقائيًا».
+- New Socks5Auto: fetches free public SOCKS5 lists from 6 sources, parses/dedupes ip:port (unit-tested), probes up to 400 candidates in parallel batches of 32 with 4s timeouts against https://api.telegram.org/, saves the first real winner encrypted (bot_socks_host/port), reuses it, swaps automatically when it dies (connect retry + mid-poll after 3 network failures + background retry in 2 min). Hard ceiling ~90s per discovery; steps shown live inside the bot card; never hangs.
+- Bot card is token-only now: api_id/api_hash fields removed from bot mode, no proxy options needed. Connected only after real Bot API getMe with his token. Saved MTProto proxy, Gemini and DeepSeek untouched.
+- Head efe225020ce6fa4dfe570da061bbb925dc79e3e4 on main; Android Build #22 run 52014412277 Status Success literal, artifact eren-agent-debug-apk 50.2 MB sha256:8df0a357c7b09a8bb6661c79461318f6da83d5b849baa66e8880c0a42e647843. CI is not phone proof; live bot connection unverified until آرام installs and saves token.
