@@ -4,8 +4,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 /**
  * Background protocol layer (EREN AGENT 2.0). آرام's fixed condition:
@@ -188,11 +189,11 @@ class ConversationExecutor(
         // message until آرام stops the work. No switching, ever.
         onStep("أبقى بمحادثة ${chat.title} وأرد كل ما يجاوب، حتى تقول توقف.")
         var lastSeenId = history.maxOfOrNull { it.atMs } ?: 0L
-        val incoming: Flow<Any> = merge(
-            client.events.map { it as Any },
-            guidance.map { it as Any },
-        )
-        incoming.collect { item ->
+        coroutineScope {
+        val incoming = Channel<Any>(64)
+        launch { client.events.collect { incoming.send(it) } }
+        launch { guidance.collect { incoming.send(it) } }
+        for (item in incoming) {
             if (isStopped()) throw ConversationStopped()
             if (item is Guidance) {
                 // آرام directs mid-conversation: say this / send this image,
@@ -200,8 +201,8 @@ class ConversationExecutor(
                 val recent = client.history(chat.id).getOrElse { history }
                 if (!item.attachmentUri.isNullOrBlank()) {
                     val pid = client.sendPhoto(chat.id, item.attachmentUri, item.text).getOrElse {
-                        onStep("فشل إرسال الصورة: ${it.message}"); return@collect
-                    }
+                        onStep("فشل إرسال الصورة: ${it.message}"); null
+                    } ?: continue
                     sent += pid
                     onStep("أرسلت صورتك إلى ${chat.title} — معرف الرسالة $pid")
                 } else if (item.text.isNotBlank()) {
@@ -210,21 +211,21 @@ class ConversationExecutor(
                         historyText(recent)).getOrNull()
                     if (directed.isNullOrBlank() || !ContractGuard.replyAllowed(directed)) {
                         onStep("تعذرت صياغة توجيهك، أبقى بمحادثة ${chat.title}.")
-                        return@collect
+                        continue
                     }
                     val id = client.sendText(chat.id, directed).getOrElse {
-                        onStep("فشل إرسال توجيهك: ${it.message}"); return@collect
-                    }
+                        onStep("فشل إرسال توجيهك: ${it.message}"); null
+                    } ?: continue
                     sent += id
                     onStep("قلت لـ${chat.title} ما وجّهتني به — معرف الرسالة $id")
                 }
                 onSurface(chat, client.history(chat.id).getOrElse { recent })
-                return@collect
+                continue
             }
             val event = item as ProtoEvent
             if (event is ProtoEvent.MessageArrived) {
                 val msg = event.message
-                if (msg.chatId != chat.id || msg.outgoing || msg.atMs <= lastSeenId) return@collect
+                if (msg.chatId != chat.id || msg.outgoing || msg.atMs <= lastSeenId) continue
                 lastSeenId = msg.atMs
                 onStep("وصل رد من ${chat.title}: ${msg.text.take(80)}")
                 val recent = client.history(chat.id).getOrElse { history + msg }
@@ -232,17 +233,17 @@ class ConversationExecutor(
                 val reply = composeFor(chat, contract, msg.text, historyText(recent)).getOrNull()
                 if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
                     onStep("تعذرت صياغة رد مناسب، أبقى منتظراً بمحادثة ${chat.title}.")
-                    return@collect
+                    continue
                 }
                 if (isStopped()) throw ConversationStopped()
                 val id = client.sendText(chat.id, reply).getOrElse {
-                    onStep("فشل إرسال الرد: ${it.message}")
-                    return@collect
-                }
+                    onStep("فشل إرسال الرد: ${it.message}"); null
+                } ?: continue
                 sent += id
                 onStep("رددت على ${chat.title} — معرف الرسالة $id")
                 onSurface(chat, client.history(chat.id).getOrElse { recent })
             }
+        }
         }
         return Outcome(true, chat, sent)
     }
