@@ -96,4 +96,52 @@ class BrainTest {
         assertTrue(BrainClient.errorMessage("Groq", "m", 429, "{}", "k")
             .contains("الحصة"))
     }
+
+    @Test fun geminiModelsComeFromListModelsNotHardcodedNames() {
+        // آرام's live failure: every hardcoded model 404'd. The key's own
+        // ListModels decides; only generateContent text models, stable
+        // newest Flash first, preview/embedding/image excluded or last.
+        val json = """{"models":[
+          {"name":"models/gemini-embedding-001","supportedGenerationMethods":["embedContent"]},
+          {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"]},
+          {"name":"models/gemini-3-flash-preview","supportedGenerationMethods":["generateContent"]},
+          {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent","countTokens"]},
+          {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+          {"name":"models/gemini-2.0-flash-lite","supportedGenerationMethods":["generateContent"]}
+        ]}"""
+        val ranked = BrainClient.rankGeminiModels(json)
+        assertEquals("gemini-2.5-flash", ranked.first())
+        assertFalse(ranked.any { "embedding" in it || "image" in it })
+        assertTrue(ranked.indexOf("gemini-2.5-pro") < ranked.indexOf("gemini-3-flash-preview"))
+        assertTrue(BrainClient.rankGeminiModels("{}").isEmpty())
+        assertTrue(BrainClient.rankGeminiModels("not json").isEmpty())
+    }
+
+    @Test fun azureBackupRestoresWhenCanonicalBlank() {
+        // آرام's live failure: unknown-format Azure key, no saved endpoint
+        // found. The pre-switch backup must restore his Azure config.
+        val cfg = SecretStore.resolveBrain(mapOf(
+            "brain_backup_endpoint" to "https://example.cognitiveservices.azure.com/openai/v1",
+            "brain_backup_key" to "azure-key", "brain_backup_model" to "DeepSeek-V4-Pro",
+            "brain_backup_provider" to "Azure DeepSeek"))
+        assertEquals("Azure DeepSeek", cfg.provider)
+        assertEquals("azure-key", cfg.key)
+        assertTrue(cfg.endpoint.contains("azure"))
+        // Canonical still wins over backup.
+        val cur = SecretStore.resolveBrain(mapOf(
+            "azure_endpoint" to "https://generativelanguage.googleapis.com/v1beta",
+            "azure_key" to "AQ.x", "brain_backup_key" to "azure-key"))
+        assertEquals("AQ.x", cur.key)
+    }
+
+    @Test fun unknownKeyOnlyTriedAtHisOwnEndpoint() {
+        val azure = "https://example.cognitiveservices.azure.com/openai/v1"
+        assertEquals(listOf(azure), SmartKey.ownEndpoints(azure, ""))
+        assertEquals(listOf(azure), SmartKey.ownEndpoints(
+            "https://generativelanguage.googleapis.com/v1beta", azure))
+        assertTrue(SmartKey.ownEndpoints(
+            "https://generativelanguage.googleapis.com/v1beta", "").isEmpty())
+        assertTrue(SmartKey.ownEndpoints("", "").isEmpty())
+        assertEquals(listOf(azure), SmartKey.ownEndpoints(azure, azure))
+    }
 }

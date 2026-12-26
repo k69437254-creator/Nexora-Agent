@@ -81,13 +81,17 @@ object SecretStore {
     fun resolveBrain(values: Map<String, String>): BrainConfig {
         fun first(vararg names: String) =
             names.firstNotNullOfOrNull { values[it]?.trim()?.takeIf { v -> v.isNotBlank() } }.orEmpty()
+        // The pre-switch backup fills gaps too: if a later save ever left
+        // the canonical endpoint/key blank, his Azure DeepSeek config is
+        // restored from backup instead of being lost.
         val endpoint = first("azure_endpoint", "brain_endpoint", "endpoint",
-            "deepseek_endpoint", "azure_deepseek_endpoint", "api_endpoint", "base_url")
+            "deepseek_endpoint", "azure_deepseek_endpoint", "api_endpoint", "base_url",
+            "brain_backup_endpoint")
         val key = first("azure_key", "brain_key", "api_key", "deepseek_key",
-            "azure_deepseek_key", "brain_api_key", "key")
-        var provider = first("brain_provider", "provider", "brain_name")
+            "azure_deepseek_key", "brain_api_key", "key", "brain_backup_key")
+        var provider = first("brain_provider", "provider", "brain_name", "brain_backup_provider")
         if (provider.isBlank()) provider = SmartKey.providerForEndpoint(endpoint, key)
-        var model = first("azure_model", "brain_model", "model", "deepseek_model")
+        var model = first("azure_model", "brain_model", "model", "deepseek_model", "brain_backup_model")
         if (model.isBlank()) model = SmartKey.defaultModel(provider)
         return BrainConfig(endpoint, key, model, provider)
     }
@@ -98,7 +102,8 @@ object SecretStore {
         val names = listOf("azure_endpoint","brain_endpoint","endpoint","deepseek_endpoint",
             "azure_deepseek_endpoint","api_endpoint","base_url","azure_key","brain_key",
             "api_key","deepseek_key","azure_deepseek_key","brain_api_key","key",
-            "azure_model","brain_model","model","deepseek_model","brain_provider","provider","brain_name")
+            "azure_model","brain_model","model","deepseek_model","brain_provider","provider","brain_name",
+            "brain_backup_endpoint","brain_backup_key","brain_backup_model","brain_backup_provider")
         val cfg = resolveBrain(names.associateWith { get(ctx, it) })
         runCatching {
             if (cfg.endpoint.isNotBlank() && get(ctx, "azure_endpoint") != cfg.endpoint)
@@ -260,6 +265,21 @@ object SmartKey {
         }
     }
 
+    /** His OWN saved endpoints (current + pre-switch backup) that an
+     *  unrecognised-format key may be tried at — e.g. his Azure DeepSeek
+     *  key, which only works at his own endpoint, exactly as in the first
+     *  app version. Known public provider endpoints are excluded: an
+     *  unknown key is never sprayed at them. Pure, unit-tested. */
+    fun ownEndpoints(savedEndpoint: String, backupEndpoint: String): List<String> {
+        val known = listOf("generativelanguage.googleapis", "anthropic", "openrouter",
+            "groq", "api.x.ai", "perplexity", "mistral", "together",
+            "api.deepseek", "api.openai")
+        return listOf(savedEndpoint, backupEndpoint)
+            .map { it.trim() }.filter { it.isNotBlank() }
+            .filter { e -> known.none { it in e.lowercase() } }
+            .distinct()
+    }
+
     /** Detect + prove by real call, then save. On any failure the saved
      *  configuration is left completely untouched, and the error names
      *  the provider, model, HTTP status and the provider's own reason. */
@@ -294,35 +314,71 @@ object SmartKey {
             " مفتاحك المحفوظ (${saved.provider} • ${saved.model}) باقي شغالاً وما انمسح."
         else ""
         val candidates = candidatesFor(k)
-        if (candidates.isEmpty()) {
-            // Unrecognised format (e.g. his Azure DeepSeek key, which only
-            // works at his own saved endpoint): try ONLY that endpoint.
-            // Never spray the key at unrelated providers.
-            if (saved.endpoint.isNotBlank()) {
-                val provider = saved.provider.ifBlank { "Azure DeepSeek" }
-                val model = saved.model.ifBlank { "DeepSeek-V4-Pro" }
-                val r = BrainClient.probeDetailed(provider, saved.endpoint, k, model)
-                if (r.isSuccess) return save(provider, saved.endpoint, model)
-                return Result.failure(IllegalStateException(
-                    (r.exceptionOrNull()?.message ?: "ما اشتغل هذا المفتاح عند نقطة اتصالك المحفوظة.") + kept))
+        // His own endpoint(s): saved Azure DeepSeek endpoint and/or the
+        // pre-switch backup. An unrecognised key is tried ONLY there.
+        val own = ownEndpoints(saved.endpoint, SecretStore.get(ctx, "brain_backup_endpoint"))
+        suspend fun tryOwn(): Result<String>? {
+            var err = ""
+            for (ep in own) {
+                val provider = SmartKey.providerForEndpoint(ep, k)
+                    .ifBlank { "Azure DeepSeek" }
+                val model = when {
+                    ep == saved.endpoint && saved.model.isNotBlank() -> saved.model
+                    SecretStore.get(ctx, "brain_backup_model").isNotBlank() &&
+                        ep == SecretStore.get(ctx, "brain_backup_endpoint") ->
+                        SecretStore.get(ctx, "brain_backup_model")
+                    else -> "DeepSeek-V4-Pro"
+                }
+                val r = BrainClient.probeDetailed(provider, ep, k, model)
+                if (r.isSuccess) return save(provider, ep, model)
+                err = r.exceptionOrNull()?.message.orEmpty()
             }
+            return if (err.isNotBlank())
+                Result.failure(IllegalStateException(err + kept)) else null
+        }
+        if (candidates.isEmpty()) {
+            tryOwn()?.let { return it }
             return Result.failure(IllegalStateException(
-                "ما تعرّفت على صيغة هذا المفتاح، فما جرّبته عند أي مزوّد." + kept))
+                "ما تعرّفت على صيغة هذا المفتاح، وما عندك نقطة اتصال محفوظة أجرّبه عندها." + kept))
         }
         var lastError = ""
         for (c in candidates) {
+            if (c.provider == "Google Gemini") {
+                // NEVER trust hardcoded model names (they 404 when Google
+                // retires them): list the models THIS key can actually
+                // use, rank generateContent-capable ones, probe in order,
+                // and save the one that really answers.
+                val listed = BrainClient.listGeminiModels(k)
+                val models = listed.getOrElse {
+                    lastError = it.message.orEmpty()
+                    emptyList()
+                }
+                if (models.isEmpty()) {
+                    if (lastError.isBlank()) lastError =
+                        "Google Gemini: ما لقيت نموذجاً متاحاً لهذا المفتاح."
+                    break
+                }
+                for (model in models.take(10)) {
+                    val r = BrainClient.probeDetailed(c.provider, c.endpoint, k, model)
+                    if (r.isSuccess) return save(c.provider, c.endpoint, model)
+                    lastError = r.exceptionOrNull()?.message.orEmpty()
+                    if ("HTTP 401" in lastError || "HTTP 403" in lastError) break
+                    // 404/429/400 on one model: try the next listed model.
+                }
+                break
+            }
             for (model in c.models) {
                 val r = BrainClient.probeDetailed(c.provider, c.endpoint, k, model)
                 if (r.isSuccess) return save(c.provider, c.endpoint, model)
                 lastError = r.exceptionOrNull()?.message.orEmpty()
-                // Auth/quota failures will not heal by switching model.
                 if ("HTTP 401" in lastError || "HTTP 403" in lastError ||
                     "HTTP 429" in lastError) break
             }
-            // A format-matched provider that rejected the key ends the
-            // search; do not spray it at the next provider.
             if ("HTTP 401" in lastError || "HTTP 403" in lastError) break
         }
+        // Format-matched providers rejected it, but it may still be his
+        // Azure key: one last try at his own saved endpoint only.
+        if (own.isNotEmpty()) tryOwn()?.let { if (it.isSuccess) return it }
         return Result.failure(IllegalStateException(
             lastError.ifBlank { "ما اشتغل هذا المفتاح." } + kept))
     }
@@ -445,11 +501,85 @@ object BrainClient {
             }
         }
 
+    /** Ranks ListModels output (pure, unit-tested): only models that
+     *  support generateContent and are text chat models; stable Flash
+     *  first, newest version first, preview/exp last. Hardcoded names
+     *  are never trusted — Google retires them and they 404. */
+    fun rankGeminiModels(json: String): List<String> {
+        val arr = runCatching { JSONObject(json).optJSONArray("models") }.getOrNull()
+            ?: return emptyList()
+        val banned = listOf("embedding", "aqa", "imagen", "veo", "lyria", "tts",
+            "image", "live", "audio", "robotics", "computer-use", "deep-research")
+        data class M(val name: String, val score: Double)
+        val out = mutableListOf<M>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val methods = o.optJSONArray("supportedGenerationMethods")
+            val canGen = methods != null && (0 until methods.length())
+                .any { methods.optString(it) == "generateContent" }
+            if (!canGen) continue
+            val name = o.optString("name").removePrefix("models/").trim()
+            if (name.isBlank() || !name.startsWith("gemini")) continue
+            if (banned.any { it in name }) continue
+            val ver = Regex("""gemini-(\d+(?:\.\d+)?)""").find(name)
+                ?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+            var score = ver * 10
+            if ("flash" in name && "lite" !in name) score += 100
+            else if ("pro" in name) score += 60
+            else if ("lite" in name) score += 40
+            if ("latest" in name) score += 5
+            if ("preview" in name || "exp" in name) score -= 60
+            out.add(M(name, score))
+        }
+        return out.sortedByDescending { it.score }.map { it.name }.distinct()
+    }
+
+    /** Lists the models this Gemini key can really use (ListModels). */
+    suspend fun listGeminiModels(key: String): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 20_000; readTimeout = 30_000
+                    setRequestProperty("x-goog-api-key", key)
+                }
+                val code = conn.responseCode
+                val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText().orEmpty()
+                if (code !in 200..299) return@withContext Result.failure(
+                    IllegalStateException(errorMessage("Google Gemini", "قائمة النماذج", code, text, key)))
+                Result.success(rankGeminiModels(text))
+            } catch (e: Exception) {
+                Result.failure(IllegalStateException(
+                    "Google Gemini: ما وصلت للمزوّد، تحقق من الاتصال."))
+            }
+        }
+
     suspend fun complete(ctx: Context, system: String, user: String, maxTokens: Int = 900): Result<String> {
         val cfg = SecretStore.brainConfig(ctx)
         if (cfg.endpoint.isBlank() || cfg.key.isBlank()) return Result.failure(
             IllegalStateException("مفتاح API أو نقطة الاتصال غير مدخلة بعد"))
-        return call(cfg.provider, cfg.endpoint, cfg.key, cfg.model, system, user, maxTokens)
+        val first = call(cfg.provider, cfg.endpoint, cfg.key, cfg.model, system, user, maxTokens)
+        // Saved Gemini model retired (404): rediscover from ListModels,
+        // switch to a model that really answers, and save it — the brain
+        // heals itself instead of dying on a hardcoded name.
+        val isGemini = cfg.provider == "Google Gemini" ||
+            "generativelanguage.googleapis" in cfg.endpoint
+        if (first.isFailure && isGemini &&
+            "HTTP 404" in (first.exceptionOrNull()?.message ?: "")) {
+            val models = listGeminiModels(cfg.key).getOrDefault(emptyList())
+                .filter { it != cfg.model }
+            for (model in models.take(10)) {
+                val r = call("Google Gemini", cfg.endpoint, cfg.key, model, system, user, maxTokens)
+                if (r.isSuccess) {
+                    runCatching { SecretStore.put(ctx, "azure_model", model) }
+                    return r
+                }
+                val m = r.exceptionOrNull()?.message ?: ""
+                if ("HTTP 401" in m || "HTTP 403" in m) break
+            }
+        }
+        return first
     }
 
     /** Real one-shot probe; saves nothing, reports the exact reason. */

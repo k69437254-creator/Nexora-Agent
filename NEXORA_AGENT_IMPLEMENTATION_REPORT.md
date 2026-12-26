@@ -620,3 +620,21 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - CI run #11-#13 failed: legacy NexoraCoreTest still expected an
   unrecognised key to probe providers; updated to expect no
   candidates (never spray) plus AQ. Gemini detection.
+
+## EREN AGENT 2.2.3 — brain fixed at the root (2026-12-27)
+- Live failure on 2.2.2: Gemini key reached Google but every hardcoded
+  model 404'd (incl. gemini-1.5-flash); Azure DeepSeek key was rejected
+  as "unrecognised format" with no saved endpoint found.
+- Gemini: hardcoded model names are no longer trusted. The app calls
+  ListModels with his key, ranks generateContent text models (stable
+  newest Flash first, preview last, embedding/image/live excluded),
+  probes in order and saves the model that really answers. If a saved
+  Gemini model later 404s in normal use, it rediscovers and switches
+  automatically.
+- Azure DeepSeek: pre-switch backup config now fills gaps in migration,
+  so a blank canonical endpoint/key restores his Azure config instead
+  of losing it. An unrecognised-format key is tried only at his own
+  saved/backup endpoint (never sprayed at public providers), exactly
+  as the first app version connected.
+- New unit tests: ListModels ranking, backup restore, own-endpoint
+  selection. No function removed, no secrets in code/report/chat.
