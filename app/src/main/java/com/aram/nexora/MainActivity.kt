@@ -1,0 +1,1241 @@
+package com.aram.nexora
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val Bg = Color(0xFF09090F)
+private val Bg2 = Color(0xFF101018)
+private val Panel = Color(0xFF15151F)
+private val Panel2 = Color(0xFF1C1C28)
+private val Line = Color(0xFF2A2A38)
+private val Gold = Color(0xFFC9A86A)
+private val GoldBright = Color(0xFFE5C98C)
+private val Ivory = Color(0xFFF4EFE6)
+private val Muted = Color(0xFF9B97A8)
+private val Green = Color(0xFF3ECF8E)
+private val Red = Color(0xFFFF5A5A)
+
+private fun connectorColor(id: ConnectorId): Color = when (id) {
+    ConnectorId.TELEGRAM -> Color(0xFF2AABEE)
+    ConnectorId.WHATSAPP -> Color(0xFF25D366)
+    ConnectorId.INSTAGRAM -> Color(0xFFE1306C)
+    ConnectorId.YOUTUBE -> Color(0xFFFF0033)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        runCatching { AppState.loadHistory(this) }
+        runCatching { AppState.accessibilityOn.value = OrveaAccessibilityService.instance != null }
+        val cairo = FontFamily(
+            Font(R.font.cairo_regular, FontWeight.Normal),
+            Font(R.font.cairo_bold, FontWeight.Bold),
+            Font(R.font.cairo_black, FontWeight.Black),
+        )
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Gold, secondary = GoldBright, background = Bg,
+                    surface = Panel, onBackground = Ivory, onSurface = Ivory,
+                ),
+                typography = Typography(
+                    bodyLarge = TextStyle(fontFamily = cairo, fontSize = 16.sp),
+                    bodyMedium = TextStyle(fontFamily = cairo, fontSize = 14.sp),
+                    titleLarge = TextStyle(fontFamily = cairo, fontSize = 26.sp, fontWeight = FontWeight.Black),
+                    titleMedium = TextStyle(fontFamily = cairo, fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                    labelLarge = TextStyle(fontFamily = cairo, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+                ),
+            ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Surface(Modifier.fillMaxSize(), color = Bg) { OrveaApp() }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppState.accessibilityOn.value = OrveaAccessibilityService.instance != null
+    }
+}
+
+/** ORVÉA mark: a champagne ring, an ivory core, four connector nodes. */
+@Composable
+fun OrveaMark(size: Int = 44) {
+    Canvas(Modifier.size(size.dp)) {
+        val c = Offset(this.size.width / 2, this.size.height / 2)
+        val r = this.size.minDimension / 2
+        drawCircle(
+            brush = Brush.radialGradient(listOf(Panel2, Bg2), center = c, radius = r),
+            radius = r, center = c,
+        )
+        drawCircle(color = Gold, radius = r * 0.72f, center = c, style = Stroke(width = r * 0.07f))
+        drawCircle(color = Ivory, radius = r * 0.20f, center = c)
+        val nodes = listOf(
+            Offset(c.x, c.y - r * 0.72f) to Color(0xFF2AABEE),
+            Offset(c.x + r * 0.72f, c.y) to Color(0xFF25D366),
+            Offset(c.x, c.y + r * 0.72f) to Color(0xFFE1306C),
+            Offset(c.x - r * 0.72f, c.y) to Color(0xFFFF0033),
+        )
+        nodes.forEach { (pos, color) -> drawCircle(color = color, radius = r * 0.13f, center = pos) }
+    }
+}
+
+@Composable
+fun OrveaApp() {
+    var nav by remember { mutableStateOf(NavState()) }
+    val connectors by AppState.connectors.collectAsState()
+    val vpnUsing by AppState.vpnUsing.collectAsState()
+    val stream by AppState.liveStream.collectAsState()
+    val requested by AppState.requestedScreen.collectAsState()
+
+    LaunchedEffect(requested) {
+        requested?.let { nav = nav.navigate(it); AppState.requestedScreen.value = null }
+    }
+    LaunchedEffect(stream.streaming) {
+        if (!stream.streaming) nav = nav.copy(miniDismissed = false)
+    }
+    BackHandler(enabled = !nav.atRoot) { nav = nav.back() }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Bg2, Bg, Bg)))
+    ) {
+        Header(
+            screen = nav.screen,
+            labels = connectors.values
+                .filter { it.phase == ConnectorPhase.CONNECTING || it.phase == ConnectorPhase.CONNECTED }
+                .map { it.label },
+            vpnUsing = vpnUsing,
+            onSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
+        )
+        Box(Modifier.weight(1f)) {
+            AnimatedContent(
+                targetState = nav.screen,
+                transitionSpec = {
+                    (fadeIn() + slideInVertically { it / 24 }) togetherWith fadeOut()
+                },
+                label = "screen",
+            ) { screen ->
+                when (screen) {
+                    AppScreen.CONNECTORS -> ConnectorsScreen(
+                        onOpenControl = { nav = nav.navigate(AppScreen.CONTROL) },
+                        onOpenSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
+                    )
+                    AppScreen.CONTROL -> ControlScreen(
+                        onOpenLive = { nav = nav.navigate(AppScreen.LIVE) },
+                        onOpenSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
+                    )
+                    AppScreen.LIVE -> LiveScreen()
+                    AppScreen.SETTINGS -> SettingsScreen()
+                }
+            }
+        }
+        if (nav.miniVisible(stream.streaming)) {
+            MiniLiveWindow(
+                stream = stream,
+                onExpand = { nav = nav.navigate(AppScreen.LIVE) },
+                onClose = { nav = nav.copy(miniDismissed = true) },
+            )
+        }
+        BottomBar(nav.screen) { nav = nav.navigate(it) }
+    }
+}
+
+@Composable
+fun Header(screen: AppScreen, labels: List<String>, vpnUsing: Boolean, onSettings: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OrveaMark(46)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    AppIdentity.NAME, color = Ivory, fontSize = 20.sp,
+                    fontWeight = FontWeight.Black, letterSpacing = 4.sp,
+                )
+                Text(
+                    when (screen) {
+                        AppScreen.CONNECTORS -> AppIdentity.TAGLINE
+                        AppScreen.CONTROL -> "لوحة التحكم"
+                        AppScreen.LIVE -> "غرفة التحكم"
+                        AppScreen.SETTINGS -> "الإعدادات"
+                    },
+                    color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                )
+            }
+            Box(
+                Modifier.size(40.dp).clip(CircleShape).background(Panel)
+                    .border(1.dp, Line, CircleShape).clickable { onSettings() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Settings, contentDescription = "الإعدادات",
+                    tint = Muted, modifier = Modifier.size(20.dp))
+            }
+        }
+        if (labels.isNotEmpty() || vpnUsing) {
+            Row(
+                Modifier.padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                labels.forEach { label ->
+                    StatusPill(label, if (label.startsWith("Connected")) Green else Gold)
+                }
+                if (vpnUsing) StatusPill("Using VPN", GoldBright)
+            }
+        }
+    }
+}
+
+@Composable
+fun StatusPill(text: String, color: Color) {
+    Row(
+        Modifier.clip(RoundedCornerShape(50)).background(Panel)
+            .border(1.dp, color.copy(alpha = 0.55f), RoundedCornerShape(50))
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(7.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(7.dp))
+        Text(text, color = Ivory, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+fun BottomBar(screen: AppScreen, onNavigate: (AppScreen) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
+            .clip(RoundedCornerShape(28.dp)).background(Panel)
+            .border(1.dp, Line, RoundedCornerShape(28.dp))
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+    ) {
+        NavItem("الحسابات", Icons.Filled.Hub, screen == AppScreen.CONNECTORS) { onNavigate(AppScreen.CONNECTORS) }
+        NavItem("التحكم", Icons.AutoMirrored.Filled.Send, screen == AppScreen.CONTROL) { onNavigate(AppScreen.CONTROL) }
+        NavItem("البث", Icons.Filled.LiveTv, screen == AppScreen.LIVE) { onNavigate(AppScreen.LIVE) }
+        NavItem("الإعدادات", Icons.Filled.Tune, screen == AppScreen.SETTINGS) { onNavigate(AppScreen.SETTINGS) }
+    }
+}
+
+@Composable
+fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, onClick: () -> Unit) {
+    Column(
+        Modifier.clip(RoundedCornerShape(20.dp))
+            .background(if (active) Panel2 else Color.Transparent)
+            .clickable { onClick() }.padding(horizontal = 16.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, contentDescription = label, tint = if (active) Gold else Muted,
+            modifier = Modifier.size(21.dp))
+        Text(label, color = if (active) Ivory else Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+fun PanelCard(content: @Composable () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
+            .border(1.dp, Line, RoundedCornerShape(24.dp)).padding(20.dp)
+    ) { content() }
+}
+
+@Composable
+fun GoldButton(text: String, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(containerColor = Gold),
+        shape = RoundedCornerShape(16.dp),
+    ) { Text(text, color = Color(0xFF14100A), fontWeight = FontWeight.Black) }
+}
+
+@Composable
+fun GhostButton(text: String, color: Color = GoldBright, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, shape = RoundedCornerShape(16.dp)) {
+        Text(text, color = color, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** The single setup card. Shown inside the app; nothing external opens. */
+@Composable
+fun SetupBanner(onOpenSettings: () -> Unit) {
+    val notice by AppState.setupNotice.collectAsState()
+    val target by AppState.setupTarget.collectAsState()
+    val ctx = LocalContext.current
+    if (notice == null) return
+    PanelCard {
+        Text(notice!!, color = Ivory, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        GoldButton(
+            when (target) {
+                Requirement.ACCESSIBILITY -> "تفعيل إمكانية الوصول"
+                Requirement.YOUTUBE_LINK -> "ربط قناة يوتيوب"
+                else -> "فتح الإعدادات"
+            }
+        ) {
+            if (target == Requirement.ACCESSIBILITY) {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } else onOpenSettings()
+        }
+    }
+}
+
+@Composable
+fun SetupChecklist(onOpenSettings: () -> Unit) {
+    val ctx = LocalContext.current
+    val accessibilityOn by AppState.accessibilityOn.collectAsState()
+    var brainReady by remember { mutableStateOf(SecretStore.brainReady(ctx)) }
+    var youtubeLinked by remember { mutableStateOf(SecretStore.youtubeOAuthReady(ctx)) }
+    LaunchedEffect(accessibilityOn) {
+        brainReady = SecretStore.brainReady(ctx)
+        youtubeLinked = SecretStore.youtubeOAuthReady(ctx)
+    }
+    if (brainReady && accessibilityOn) return
+    PanelCard {
+        Text("الإعداد", color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black)
+        Spacer(Modifier.height(14.dp))
+        SetupStep("مفتاح العقل", brainReady)
+        SetupStep("إمكانية الوصول", accessibilityOn)
+        SetupStep("ربط يوتيوب", youtubeLinked, optional = true)
+        Spacer(Modifier.height(14.dp))
+        GoldButton(if (!brainReady) "إضافة مفتاح العقل" else "تفعيل إمكانية الوصول") {
+            if (!brainReady) onOpenSettings()
+            else ctx.startActivity(
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+}
+
+@Composable
+fun SetupStep(label: String, done: Boolean, optional: Boolean = false) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(24.dp).clip(CircleShape)
+                .background(if (done) Green.copy(alpha = 0.18f) else Panel2)
+                .border(1.dp, if (done) Green else Line, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (done) Icon(Icons.Filled.Check, contentDescription = null,
+                tint = Green, modifier = Modifier.size(14.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(label, color = if (done) Muted else Ivory, fontSize = 14.sp,
+            fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        if (optional && !done) Text("اختياري", color = Muted, fontSize = 12.sp)
+    }
+}
+
+@Composable
+fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
+    val ctx = LocalContext.current
+    val connectors by AppState.connectors.collectAsState()
+    val selected by AppState.selected.collectAsState()
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text("حساباتك", color = Ivory, fontSize = 30.sp, fontWeight = FontWeight.Black)
+            Text("اختر حساباً، ثم اكتب أمرك.", color = Muted, fontSize = 14.sp)
+        }
+        item { SetupChecklist(onOpenSettings) }
+        item { SetupBanner(onOpenSettings) }
+        items(ConnectorId.entries.toList()) { id ->
+            val state = connectors[id] ?: ConnectorState(id)
+            val isSelected = id in selected
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
+                    .border(
+                        if (isSelected) 1.5.dp else 1.dp,
+                        if (isSelected) Gold else Line,
+                        RoundedCornerShape(24.dp),
+                    )
+                    .clickable {
+                        val missing = RequirementGate.missingForConnect(
+                            id, AgentEngine.setupState(ctx))
+                        if (missing.isNotEmpty()) {
+                            AppState.showSetupOnce(ctx, missing)
+                        } else {
+                            AppState.clearSetup()
+                            AppState.selected.value = listOf(id)
+                            AgentEngine.connect(ctx, id)
+                            onOpenControl()
+                        }
+                    }
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier.size(54.dp).clip(CircleShape)
+                        .background(connectorColor(id).copy(alpha = 0.16f))
+                        .border(1.dp, connectorColor(id).copy(alpha = 0.6f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(id.displayName.take(1), color = connectorColor(id),
+                        fontSize = 24.sp, fontWeight = FontWeight.Black)
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(id.displayName, color = Ivory, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                    Text(
+                        id.arabicName + if (state.detail.isNotBlank()) " • ${state.detail}" else "",
+                        color = Muted, fontSize = 13.sp, maxLines = 1,
+                    )
+                }
+                StatusPill(
+                    when (state.phase) {
+                        ConnectorPhase.CONNECTED -> "Connected"
+                        ConnectorPhase.CONNECTING -> "Connecting"
+                        ConnectorPhase.FAILED -> "حاول مجدداً"
+                        ConnectorPhase.DISCONNECTED -> "اتصال"
+                    },
+                    when (state.phase) {
+                        ConnectorPhase.CONNECTED -> Green
+                        ConnectorPhase.FAILED -> Red
+                        else -> Gold
+                    },
+                )
+                Icon(Icons.Filled.ChevronLeft, contentDescription = null, tint = Muted,
+                    modifier = Modifier.size(20.dp))
+            }
+        }
+        item {
+            GhostButton("تحديد الكل") {
+                AppState.selected.value = ConnectorId.entries
+                AppState.addMessage(ctx, false, "حددت كل الحسابات. اكتب أمرك.")
+                onOpenControl()
+            }
+        }
+    }
+}
+
+@Composable
+fun ControlScreen(onOpenLive: () -> Unit, onOpenSettings: () -> Unit) {
+    val ctx = LocalContext.current
+    val messages by AppState.messages.collectAsState()
+    val active by AppState.activeContract.collectAsState()
+    var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val attachmentName by AppState.pendingAttachmentName.collectAsState()
+    val attachLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            var name = "فيديو مرفق"
+            runCatching {
+                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) name = c.getString(0)
+                }
+            }
+            AppState.pendingAttachmentUri.value = uri.toString()
+            AppState.pendingAttachmentName.value = name
+        }
+    }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.padding(horizontal = 20.dp)) { SetupBanner(onOpenSettings) }
+        if (active != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill("يعمل داخل ${active!!.connector.displayName}", Gold)
+                Spacer(Modifier.width(10.dp))
+                Text("مشاهدة البث", color = GoldBright, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { onOpenLive() })
+            }
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            state = listState,
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (messages.isEmpty()) {
+                item {
+                    PanelCard {
+                        Text("لوحة التحكم", color = Ivory, fontSize = 20.sp, fontWeight = FontWeight.Black)
+                        Spacer(Modifier.height(6.dp))
+                        Text("اكتب أمرك، ويُنفَّذ كما هو.", color = Muted, fontSize = 14.sp)
+                        Spacer(Modifier.height(14.dp))
+                        listOf(
+                            "ابحث بيوتيوب عن أغنية وشغّلها",
+                            "رد على تعليقات قناتي",
+                            "راسل @user بتيليغرام وگول له هلا واستمر وياه",
+                        ).forEach { example ->
+                            Text(
+                                example, color = GoldBright, fontSize = 13.sp,
+                                modifier = Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp)).background(Panel2)
+                                    .clickable { input = example }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                    }
+                }
+            }
+            items(messages) { msg -> MessageBubble(msg) }
+        }
+        if (attachmentName != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.AttachFile, contentDescription = null, tint = Gold,
+                    modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(attachmentName!!, color = Ivory, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Icon(Icons.Filled.Close, contentDescription = "إزالة المرفق", tint = Muted,
+                    modifier = Modifier.size(19.dp).clickable {
+                        AppState.pendingAttachmentUri.value = null
+                        AppState.pendingAttachmentName.value = null
+                    })
+            }
+        }
+        Composer(
+            value = input,
+            placeholder = "اكتب أمرك…",
+            onValueChange = { input = it },
+            onAttach = { attachLauncher.launch(arrayOf("video/*")) },
+            onStop = if (active != null) ({ AgentEngine.stopAll(ctx, "") }) else null,
+            onSend = {
+                val text = input.trim()
+                if (text.isNotEmpty()) {
+                    input = ""
+                    scope.launch { handleOrder(ctx, text) }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+fun Composer(
+    value: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    onAttach: (() -> Unit)? = null,
+    onStop: (() -> Unit)? = null,
+    onSend: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onAttach != null) {
+            Icon(Icons.Filled.AttachFile, contentDescription = "إرفاق فيديو", tint = Gold,
+                modifier = Modifier.size(26.dp).clickable { onAttach() })
+            Spacer(Modifier.width(8.dp))
+        }
+        if (onStop != null) {
+            Icon(Icons.Filled.StopCircle, contentDescription = "توقف", tint = Red,
+                modifier = Modifier.size(32.dp).clickable { onStop() })
+            Spacer(Modifier.width(8.dp))
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.weight(1f),
+            placeholder = { Text(placeholder, color = Muted) },
+            shape = RoundedCornerShape(26.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Gold, unfocusedBorderColor = Line,
+                focusedContainerColor = Panel, unfocusedContainerColor = Panel,
+                focusedTextColor = Ivory, unfocusedTextColor = Ivory,
+                cursorColor = Gold,
+            ),
+            maxLines = 4,
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier.size(50.dp).clip(CircleShape)
+                .background(Brush.linearGradient(listOf(GoldBright, Gold)))
+                .clickable { onSend() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "إرسال",
+                tint = Color(0xFF14100A))
+        }
+    }
+}
+
+@Composable
+fun MessageBubble(msg: ChatMessage) {
+    val time = remember(msg.atMs) {
+        SimpleDateFormat("hh:mm a", Locale.ENGLISH).format(Date(msg.atMs))
+    }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (msg.fromUser) Arrangement.Start else Arrangement.End,
+    ) {
+        Column(
+            Modifier.fillMaxWidth(if (msg.isStep) 0.94f else 0.85f)
+                .clip(RoundedCornerShape(20.dp))
+                .background(
+                    when {
+                        msg.isStep -> Panel
+                        msg.fromUser -> Color(0xFF2A2118)
+                        else -> Panel2
+                    }
+                )
+                .border(
+                    1.dp,
+                    when {
+                        msg.isStep -> Line
+                        msg.fromUser -> Gold.copy(alpha = 0.45f)
+                        else -> Line
+                    },
+                    RoundedCornerShape(20.dp),
+                )
+                .padding(horizontal = 15.dp, vertical = 11.dp),
+        ) {
+            if (msg.isStep) {
+                Text("خطوة حية", color = Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(2.dp))
+            }
+            Text(msg.text, color = Ivory, fontSize = 15.sp, lineHeight = 22.sp)
+            Text(time, color = Muted, fontSize = 10.sp)
+        }
+    }
+}
+
+private suspend fun handleOrder(ctx: android.content.Context, text: String) {
+    AppState.addMessage(ctx, true, text)
+    val selected = AppState.selected.value
+    val active = AppState.activeContract.value
+    if (active != null && !IntentRouter.isStop(text)) {
+        if (IntentRouter.isCorrection(text) && IntentRouter.detectAction(text) == null) {
+            AppState.step(ctx, "وصل تصحيحك وانضم للمهمة الجارية.")
+            AppState.liveFrame(
+                AppState.liveStream.value.mode.ifBlank { "api" },
+                active.connector, AppState.liveStream.value.title,
+                AppState.liveStream.value.lines + "تصحيح: $text",
+                AppState.liveStream.value.progressPercent,
+            )
+            return
+        }
+        AppState.step(ctx, "وصل أمرك الجديد أثناء العمل.")
+    }
+    val attachmentUri = AppState.pendingAttachmentUri.value
+    val attachmentName = AppState.pendingAttachmentName.value
+    fun withAttachment(contract: TaskContract): TaskContract =
+        contract.copy(attachmentUri = attachmentUri, attachmentName = attachmentName)
+    when (val decision = IntentRouter.route(text, selected, AppState.stopLatched.value)) {
+        is RouteDecision.Stop -> AgentEngine.stopAll(ctx, "")
+        is RouteDecision.MentionOnly -> {
+            val states = AppState.connectors.value.values
+                .joinToString("، ") { "${it.id.displayName}: ${it.label}" }
+            AppState.addMessage(ctx, false,
+                if (active != null) "أعمل الآن داخل ${active.connector.displayName}. $states"
+                else states)
+        }
+        is RouteDecision.SelectConnectors -> {
+            AppState.selected.value = decision.connectors
+            if (decision.selectAll) {
+                AppState.addMessage(ctx, false, "حددت كل الحسابات. اكتب أمرك.")
+            } else {
+                decision.connectors.forEach { AgentEngine.connect(ctx, it) }
+            }
+        }
+        is RouteDecision.Execute -> {
+            AgentEngine.execute(ctx, withAttachment(decision.contract))
+            if (decision.contract.action == AgentAction.PUBLISH) {
+                AppState.pendingAttachmentUri.value = null
+                AppState.pendingAttachmentName.value = null
+            }
+        }
+        is RouteDecision.NeedsBrain -> {
+            if (!SecretStore.brainReady(ctx)) {
+                AppState.showSetupOnce(ctx, listOf(Requirement.BRAIN_KEY))
+                return
+            }
+            AppState.step(ctx, "أفهم أمرك…")
+            val parsed = BrainClient.parseOrder(ctx, text, selected)
+            val obj = parsed.getOrElse {
+                AppState.addMessage(ctx, false, "تعذر فهم الأمر. لم يُنفَّذ شيء.")
+                return
+            }
+            if (!obj.optBoolean("isOrder", false)) {
+                AppState.addMessage(ctx, false, "هذا كلام، لا أمر تنفيذ.")
+                return
+            }
+            val connectorName = obj.optString("connector", "")
+            val connector = ConnectorId.entries.firstOrNull {
+                it.name.equals(connectorName, true) || it.displayName.equals(connectorName, true)
+            } ?: selected.firstOrNull()
+            if (connector == null) {
+                AppState.addMessage(ctx, false, "أي حساب؟ Telegram، WhatsApp، Instagram، أم YouTube؟")
+                return
+            }
+            fun opt(name: String) = obj.optString(name, "")
+                .takeIf { it.isNotBlank() && it != "null" }
+            val action = AgentAction.normalize(opt("action"))
+            val contract = TaskContract(
+                id = "task-" + System.currentTimeMillis(),
+                originalOrder = text,
+                connector = connector,
+                person = opt("person"),
+                message = opt("message"),
+                action = if (opt("person") != null && action == AgentAction.OTHER)
+                    AgentAction.MESSAGE else action,
+                continuous = obj.optBoolean("continuous", false) || IntentRouter.wantsContinuous(text),
+                query = opt("query") ?: IntentRouter.extractQuery(text),
+                title = opt("title") ?: IntentRouter.extractTitle(text),
+                description = opt("description") ?: IntentRouter.extractDescription(text),
+                privacy = opt("privacy") ?: IntentRouter.extractPrivacy(text),
+                explicitOpenApp = action == AgentAction.OPEN,
+            )
+            AgentEngine.execute(ctx, withAttachment(contract))
+            if (contract.action == AgentAction.PUBLISH) {
+                AppState.pendingAttachmentUri.value = null
+                AppState.pendingAttachmentName.value = null
+            }
+        }
+        is RouteDecision.Chat -> {
+            if (!SecretStore.brainReady(ctx)) {
+                AppState.showSetupOnce(ctx, listOf(Requirement.BRAIN_KEY))
+                return
+            }
+            val reply = BrainClient.chatReply(ctx, AppState.historyText(), text)
+            AppState.addMessage(ctx, false, reply.getOrElse { "تعذر الرد الآن." })
+        }
+    }
+}
+
+/**
+ * Control room: continuous broadcast of the agent's own work surface inside
+ * the app. Orders, corrections and stop are issued while watching.
+ */
+@Composable
+fun LiveScreen() {
+    val ctx = LocalContext.current
+    val stream by AppState.liveStream.collectAsState()
+    val active by AppState.activeContract.collectAsState()
+    val result by AppState.youtubeResult.collectAsState()
+    val messages by AppState.messages.collectAsState()
+    var command by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(stream.streaming) {
+        while (stream.streaming) {
+            nowMs = System.currentTimeMillis()
+            kotlinx.coroutines.delay(250)
+        }
+    }
+    val elapsedSec = if (stream.startedAtMs > 0)
+        ((nowMs - stream.startedAtMs) / 1000).coerceAtLeast(0) else 0
+    val steps = messages.filter { it.isStep }.takeLast(8)
+
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("غرفة التحكم", color = Ivory, fontSize = 26.sp,
+                    fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                if (stream.streaming) StatusPill("LIVE", Red)
+                else StatusPill("البث متوقف", Muted)
+            }
+            PanelCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.LiveTv, contentDescription = null,
+                        tint = if (stream.streaming) Red else Muted)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stream.title.ifBlank { "بانتظار أمرك" },
+                        color = Ivory, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "${elapsedSec} ثانية" +
+                        (stream.connector?.let { " • ${it.displayName}" } ?: ""),
+                    color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                )
+                if (stream.progressPercent in 0..100) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50))
+                        .background(Panel2)) {
+                        Box(Modifier.fillMaxWidth(stream.progressPercent / 100f).height(8.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Brush.linearGradient(listOf(Gold, GoldBright))))
+                    }
+                    Text("${stream.progressPercent}٪", color = Muted, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(12.dp))
+                if (stream.lines.isEmpty()) {
+                    Text("يبدأ البث مع أول أمر.", color = Muted, fontSize = 14.sp)
+                } else {
+                    stream.lines.forEach { line ->
+                        Text(line, color = Ivory, fontSize = 14.sp, lineHeight = 21.sp,
+                            modifier = Modifier.padding(vertical = 2.dp))
+                    }
+                }
+            }
+            result?.let { video ->
+                PanelCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.PlayCircle, contentDescription = null,
+                            tint = Color(0xFFFF0033))
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(video.title, color = Ivory, fontWeight = FontWeight.Bold)
+                            if (video.channelTitle.isNotBlank()) {
+                                Text(video.channelTitle, color = Muted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    YouTubeEmbedPlayer(video.videoId)
+                }
+            }
+            if (steps.isNotEmpty()) {
+                PanelCard {
+                    Text("الخطوات", color = Ivory, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Spacer(Modifier.height(8.dp))
+                    steps.forEach {
+                        Text(it.text, color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
+                            modifier = Modifier.padding(vertical = 2.dp))
+                    }
+                }
+            }
+        }
+        if (active != null) {
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                GhostButton("توقف", Red) { AgentEngine.stopAll(ctx, "") }
+            }
+        }
+        Composer(
+            value = command,
+            placeholder = "أمر، تصحيح، أو توقف…",
+            onValueChange = { command = it },
+            onSend = {
+                val text = command.trim()
+                if (text.isNotEmpty()) {
+                    command = ""
+                    scope.launch { handleOrder(ctx, text) }
+                }
+            },
+        )
+    }
+}
+
+/** Opaque mini broadcast, only during real work, closable. */
+@Composable
+fun MiniLiveWindow(stream: LiveStream, onExpand: () -> Unit, onClose: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(20.dp)).background(Panel2)
+            .border(1.dp, Red.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+            .clickable { onExpand() }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StatusPill("LIVE", Red)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(stream.title.ifBlank { "يعمل الآن…" }, color = Ivory,
+                fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(
+                "غرفة التحكم" +
+                    if (stream.progressPercent in 0..100) " • ${stream.progressPercent}٪" else "",
+                color = Muted, fontSize = 11.sp, maxLines = 1,
+            )
+        }
+        Icon(Icons.Filled.Close, contentDescription = "إخفاء البث", tint = Muted,
+            modifier = Modifier.size(20.dp).clickable { onClose() })
+    }
+}
+
+/** Official YouTube embedded player, playback only inside the app. */
+@Composable
+fun YouTubeEmbedPlayer(videoId: String) {
+    AndroidView(
+        modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(16.dp)),
+        factory = { context ->
+            WebView(context).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?, request: android.webkit.WebResourceRequest?,
+                    ): Boolean {
+                        val host = request?.url?.host.orEmpty()
+                        return !(host.contains("youtube") || host.contains("googlevideo") ||
+                            host.contains("ytimg") || host.contains("gstatic"))
+                    }
+                }
+                loadUrl("https://www.youtube-nocookie.com/embed/$videoId?autoplay=1&playsinline=1&rel=0")
+            }
+        },
+        update = { view ->
+            val target = "https://www.youtube-nocookie.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
+            if (view.url == null || !view.url!!.contains(videoId)) view.loadUrl(target)
+        },
+    )
+}
+
+@Composable
+fun SettingsScreen() {
+    val ctx = LocalContext.current
+    var endpoint by remember { mutableStateOf(SecretStore.endpoint(ctx)) }
+    var apiKey by remember { mutableStateOf(SecretStore.apiKey(ctx)) }
+    var model by remember { mutableStateOf(SecretStore.model(ctx)) }
+    var socksHost by remember { mutableStateOf(SecretStore.socksHost(ctx)) }
+    var socksPort by remember {
+        mutableStateOf(SecretStore.socksPort(ctx).takeIf { it > 0 }?.toString() ?: "")
+    }
+    var socksUser by remember { mutableStateOf(SecretStore.socksUser(ctx)) }
+    var socksPass by remember { mutableStateOf(SecretStore.socksPass(ctx)) }
+    var youtubeLinked by remember { mutableStateOf(SecretStore.youtubeOAuthReady(ctx)) }
+    var youtubeStatus by remember {
+        mutableStateOf(
+            if (SecretStore.youtubeOAuthReady(ctx))
+                "مربوطة: ${SecretStore.youtubeChannelTitle(ctx)}"
+            else ""
+        )
+    }
+    var status by remember { mutableStateOf("") }
+    var advancedOpen by remember { mutableStateOf(endpoint.isBlank()) }
+    var vpnOpen by remember { mutableStateOf(socksHost.isNotBlank()) }
+    val scope = rememberCoroutineScope()
+    val accessibilityOn by AppState.accessibilityOn.collectAsState()
+
+    fun saveAll() {
+        SecretStore.put(ctx, "azure_endpoint", endpoint.trim())
+        SecretStore.put(ctx, "azure_key", apiKey.trim())
+        SecretStore.put(ctx, "azure_model", model.trim().ifBlank { "DeepSeek-V4-Pro" })
+        SecretStore.put(ctx, "socks_host", socksHost.trim())
+        SecretStore.put(ctx, "socks_port", socksPort.trim())
+        SecretStore.put(ctx, "socks_user", socksUser.trim())
+        SecretStore.put(ctx, "socks_pass", socksPass)
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("الإعدادات", color = Ivory, fontSize = 28.sp, fontWeight = FontWeight.Black)
+
+        PanelCard {
+            SectionTitle("العقل", SecretStore.brainReady(ctx))
+            Spacer(Modifier.height(12.dp))
+            OrveaField("مفتاح العقل", apiKey, password = true) { apiKey = it }
+            Text(
+                "إعدادات متقدمة", color = GoldBright, fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable { advancedOpen = !advancedOpen }
+                    .padding(vertical = 8.dp),
+            )
+            if (advancedOpen) {
+                OrveaField("نقطة الاتصال", endpoint) { endpoint = it }
+                OrveaField("النموذج", model) { model = it }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GoldButton("حفظ") { saveAll(); status = "تم الحفظ." }
+                GhostButton("اختبار") {
+                    saveAll(); status = "جارٍ الاختبار…"
+                    scope.launch {
+                        status = BrainClient.testConnection(ctx)
+                            .getOrElse { "تعذر الاتصال. تحقق من المفتاح." }
+                    }
+                }
+            }
+        }
+
+        PanelCard {
+            SectionTitle("إمكانية الوصول", accessibilityOn)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (accessibilityOn) "مفعّلة." else "غير مفعّلة.",
+                color = if (accessibilityOn) Green else Muted, fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(12.dp))
+            GhostButton("فتح الإعدادات") {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+
+        PanelCard {
+            SectionTitle("يوتيوب", youtubeLinked)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (youtubeLinked) youtubeStatus.ifBlank { "القناة مربوطة." }
+                else "القناة غير مربوطة.",
+                color = if (youtubeLinked) Green else Muted, fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!youtubeLinked) {
+                    Button(
+                        onClick = {
+                            saveAll()
+                            YouTubeOAuth.beginAuth(ctx)
+                                .onSuccess { ctx.startActivity(it) }
+                                .onFailure {
+                                    youtubeStatus = it.message ?: "خدمة ربط يوتيوب غير مفعّلة بعد."
+                                }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF0033)),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text("ربط قناة يوتيوب", color = Color.White, fontWeight = FontWeight.Black)
+                    }
+                } else {
+                    GhostButton("قطع الربط", Red) {
+                        SecretStore.clearYouTubeTokens(ctx)
+                        youtubeLinked = false
+                        youtubeStatus = ""
+                    }
+                }
+            }
+            if (!youtubeLinked && youtubeStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(youtubeStatus, color = Muted, fontSize = 13.sp)
+            }
+        }
+
+        PanelCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("VPN تيليغرام", color = Ivory, fontSize = 17.sp,
+                    fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                Text(
+                    if (vpnOpen) "إخفاء" else "إظهار", color = GoldBright,
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { vpnOpen = !vpnOpen },
+                )
+            }
+            if (vpnOpen) {
+                Spacer(Modifier.height(12.dp))
+                OrveaField("الخادم", socksHost) { socksHost = it }
+                OrveaField("المنفذ", socksPort) { socksPort = it.filter { c -> c.isDigit() } }
+                OrveaField("المستخدم", socksUser) { socksUser = it }
+                OrveaField("كلمة السر", socksPass, password = true) { socksPass = it }
+                Spacer(Modifier.height(10.dp))
+                GoldButton("حفظ") { saveAll(); status = "تم الحفظ." }
+            }
+        }
+
+        if (status.isNotBlank()) Text(status, color = GoldBright, fontSize = 14.sp)
+        val versionName = remember {
+            runCatching {
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+            }.getOrNull() ?: ""
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OrveaMark(30)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "${AppIdentity.NAME} $versionName • آرام أويال",
+                color = Muted, fontSize = 12.sp, letterSpacing = 1.sp,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+fun SectionTitle(title: String, done: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black,
+            modifier = Modifier.weight(1f))
+        if (done) {
+            Icon(Icons.Filled.Check, contentDescription = null, tint = Green,
+                modifier = Modifier.size(19.dp))
+        }
+    }
+}
+
+@Composable
+fun OrveaField(label: String, value: String, password: Boolean = false, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label, color = Muted) },
+        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+        shape = RoundedCornerShape(16.dp),
+        singleLine = true,
+        visualTransformation = if (password) PasswordVisualTransformation()
+            else VisualTransformation.None,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Gold, unfocusedBorderColor = Line,
+            focusedContainerColor = Bg2, unfocusedContainerColor = Bg2,
+            focusedTextColor = Ivory, unfocusedTextColor = Ivory,
+            cursorColor = Gold,
+        ),
+    )
+}
+
+/** Receives the Google sign-in return and proves the channel. */
+class OAuthRedirectActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val uri = intent?.data
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel)) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Surface(Modifier.fillMaxSize(), color = Bg) {
+                        Column(
+                            Modifier.fillMaxSize().padding(28.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            OrveaMark(72)
+                            Spacer(Modifier.height(18.dp))
+                            Text("ربط قناة يوتيوب", color = Ivory, fontSize = 22.sp,
+                                fontWeight = FontWeight.Black)
+                            Spacer(Modifier.height(6.dp))
+                            Text("جارٍ التحقق من قناتك…", color = Muted, fontSize = 15.sp)
+                        }
+                    }
+                }
+            }
+        }
+        val ctx = this
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+            val message = if (uri == null) {
+                "تعذر إتمام الربط."
+            } else {
+                YouTubeOAuth.handleRedirect(ctx, uri)
+                    .getOrElse { it.message ?: "تعذر إتمام الربط." }
+            }
+            AppState.addMessage(ctx, false, message)
+            if (SecretStore.youtubeOAuthReady(ctx)) {
+                AppState.clearSetup()
+                AppState.setConnector(ConnectorState(ConnectorId.YOUTUBE,
+                    ConnectorPhase.CONNECTED,
+                    "متصل بقناة ${SecretStore.youtubeChannelTitle(ctx)}",
+                    System.currentTimeMillis()))
+                AppState.statusLine.value = "Connected YouTube"
+            }
+            AppState.requestedScreen.value = AppScreen.SETTINGS
+            startActivity(Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            finish()
+        }
+    }
+}
