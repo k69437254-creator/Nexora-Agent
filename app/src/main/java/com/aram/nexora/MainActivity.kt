@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -224,7 +225,7 @@ class CrashActivity : android.app.Activity() {
         }
         val body = android.widget.TextView(this).apply {
             text = "التطبيق ما انهار بصمت هالمرة. صوّر هاي الشاشة وأرسلها " +
-                "للمطوّر Aram Aoyal dev حتى يصلح السبب الحقيقي.\n\n" +
+                "للمطوّر Aram Aoyal حتى يصلح السبب الحقيقي.\n\n" +
                 trace.take(6000)
             textSize = 13f
             setTextColor(0xFFB3A58F.toInt())
@@ -914,7 +915,9 @@ fun MessageBubble(msg: ChatMessage) {
         horizontalArrangement = if (msg.fromUser) Arrangement.Start else Arrangement.End,
     ) {
         Column(
-            Modifier.fillMaxWidth(if (msg.isStep) 0.94f else 0.85f)
+            // Bubble sized to the message itself, never a fixed wide
+            // slab for a short text; long messages cap and wrap.
+            Modifier.widthIn(max = if (msg.isStep) 360.dp else 320.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(
                     when {
@@ -1175,7 +1178,7 @@ fun LiveScreen() {
                         ) {
                             Text(
                                 m.text, color = Ivory, fontSize = 14.sp, lineHeight = 20.sp,
-                                modifier = Modifier.fillMaxWidth(0.85f)
+                                modifier = Modifier.widthIn(max = 320.dp)
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
                                     .border(1.dp,
@@ -1744,7 +1747,7 @@ fun SettingsScreen() {
                     color = Ivory, fontSize = 14.sp, fontWeight = FontWeight.Black,
                 )
                 Text(
-                    "Aram Aoyal dev",
+                    "Aram Aoyal",
                     color = GoldBright, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 )
             }

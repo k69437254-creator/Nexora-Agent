@@ -613,3 +613,7 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   appears inside its own section card (brain, Telegram bot/personal,
   proxy, WhatsApp, YouTube, Instagram, background) — the shared
   bottom-of-list status is deleted entirely.
+- آرام's orders same version: "dev" removed — visible credit is
+  "Aram Aoyal" everywhere (settings, notifications, persona answer);
+  chat bubbles (user, agent, live room) wrap their content size
+  instead of a fixed wide slab for short messages.

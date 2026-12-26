@@ -498,7 +498,7 @@ class AgentForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(AppIdentity.NAME)
             .setContentText(text)
-            .setSubText("Aram Aoyal dev")
+            .setSubText("Aram Aoyal")
             .setColor(0xFF8A3324.toInt())
             .setLargeIcon(runCatching {
                 android.graphics.BitmapFactory.decodeResource(resources, R.drawable.eren_icon)
@@ -579,7 +579,7 @@ object ErenNotifier {
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setSubText("EREN AGENT • Aram Aoyal dev")
+            .setSubText("EREN AGENT • Aram Aoyal")
             .setColor(0xFF8A3324.toInt())
             .setContentIntent(open)
             .setAutoCancel(true)
