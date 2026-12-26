@@ -156,3 +156,13 @@ class BotTest {
         assertTrue(IntentRouter.route("توقف", emptyList(), false) is RouteDecision.Stop)
     }
 }
+
+class TorEmbeddedTest {
+    @org.junit.Test fun bootstrapPercentParsesTorLog() {
+        org.junit.Assert.assertEquals(45, TorEmbedded.bootstrapPercent(
+            "Jan 01 00:00:00.000 [notice] Bootstrapped 45% (loading_descriptors): Loading relay descriptors"))
+        org.junit.Assert.assertEquals(100, TorEmbedded.bootstrapPercent(
+            "[notice] Bootstrapped 100% (done): Done"))
+        org.junit.Assert.assertNull(TorEmbedded.bootstrapPercent("[notice] Opening Socks listener"))
+    }
+}

@@ -10,8 +10,8 @@ android {
         applicationId = "com.aram.nexora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.2.9"
+        versionCode = 20
+        versionName = "2.3.0"
     }
     // Release signing credentials come only from environment variables
     // (GitHub Actions secrets), never from the repository.
@@ -46,7 +46,12 @@ android {
     lint { checkReleaseBuilds = false }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
-    packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE,LICENSE.txt,NOTICE,NOTICE.txt}" } }
+    packaging {
+        resources { excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE,LICENSE.txt,NOTICE,NOTICE.txt}" }
+        // Embedded Tor runs libtor.so as a subprocess: native libs must
+        // be extracted to disk, not loaded straight from the APK.
+        jniLibs { useLegacyPackaging = true }
+    }
 }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
@@ -58,6 +63,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Official TDLib (Telegram MTProto) with prebuilt Android binaries.
     implementation("dev.g000sha256:tdl-coroutines:5.0.0")
+    // Embedded Tor client (Guardian Project, BSD-3): ships libtor.so,
+    // run locally as a subprocess exposing SOCKS5 on 127.0.0.1 for the
+    // Telegram bot. No external proxy, no step from آرام.
+    implementation("info.guardianproject:tor-android:0.4.9.18.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

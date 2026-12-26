@@ -79,9 +79,11 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
 
     companion object {
         fun botProxy(ctx: Context): Proxy? {
-            // Automatic SOCKS5 route first (fetched/probed/saved by
-            // Socks5Auto); آرام's manual SOCKS5/HTTP stays as fallback.
-            // His MTProto proxy is never touched by this path.
+            // Embedded Tor first (local SOCKS5, no external proxy to
+            // find); free-list SOCKS5 and آرام's manual SOCKS5/HTTP
+            // are last-resort fallbacks only. His MTProto proxy is
+            // never touched by this path.
+            TorEmbedded.proxy()?.let { return it }
             Socks5Auto.saved(ctx)?.let { return Socks5Auto.proxyOf(it) }
             if (!SecretStore.proxyConfigured(ctx)) return null
             val host = SecretStore.socksHost(ctx)
@@ -145,13 +147,21 @@ class TelegramBotClient(
                 "ألصق توكن البوت مرة واحدة من الإعدادات."))
             return state
         }
-        // «هو يشتغل لوحده»: fetch/probe/swap SOCKS5 automatically,
-        // steps live in the bot card, no step from آرام.
+        // «هو يشتغل لوحده» + «بعدك ترقع»: embedded Tor is the route,
+        // free SOCKS5 lists only if Tor cannot bootstrap. Steps live
+        // in the bot card, no step from آرام beyond the token.
         if (ctx != null) {
             setState(LoginState(LoginStage.CONNECTING,
-                "أجهّز طريق SOCKS5 تلقائياً للبوت…"))
-            Socks5Auto.ensure(ctx) { step ->
+                "أشغّل Tor المدمج للبوت…"))
+            val torOk = TorEmbedded.ensure(ctx) { step ->
                 setState(LoginState(LoginStage.CONNECTING, step))
+            }
+            if (!torOk) {
+                setState(LoginState(LoginStage.CONNECTING,
+                    "Tor ما أكمل، أجرّب SOCKS5 احتياطياً أخيراً…"))
+                Socks5Auto.ensure(ctx) { step ->
+                    setState(LoginState(LoginStage.CONNECTING, step))
+                }
             }
         }
         return try {
@@ -184,7 +194,7 @@ class TelegramBotClient(
         } catch (e: Exception) {
             setState(LoginState(LoginStage.FAILED,
                 "تعذر اتصال البوت الآن (${e.message ?: "خطأ شبكة"}). " +
-                    "أعيد جلب وفحص SOCKS5 تلقائياً بالخلفية دون أي خطوة منك."))
+                    "أعيد تشغيل Tor المدمج تلقائياً بالخلفية دون أي خطوة منك."))
             state
         }
     }
@@ -200,11 +210,17 @@ class TelegramBotClient(
         } catch (e: Exception) {
             val c = ctx ?: throw e
             setState(LoginState(LoginStage.CONNECTING,
-                "الطريق الحالي مات، أبدّل SOCKS5 تلقائياً وأعيد التحقق…"))
-            Socks5Auto.invalidate(c)
-            Socks5Auto.ensure(c) { step ->
+                "الطريق الحالي مات، أعيد تشغيل Tor المدمج وأعيد التحقق…"))
+            TorEmbedded.stop()
+            val torOk = TorEmbedded.ensure(c) { step ->
                 setState(LoginState(LoginStage.CONNECTING, step))
-            } ?: throw e
+            }
+            if (!torOk) {
+                Socks5Auto.invalidate(c)
+                Socks5Auto.ensure(c) { step ->
+                    setState(LoginState(LoginStage.CONNECTING, step))
+                } ?: throw e
+            }
             return transport.call("getMe", JSONObject()).getJSONObject("result")
         }
     }
@@ -264,10 +280,16 @@ class TelegramBotClient(
                     if (netFails >= 3 && ctx != null) {
                         netFails = 0
                         bus.emit(ProtoEvent.Step(
-                            "مات بروكسي البوت، أبدّله تلقائياً…"))
-                        Socks5Auto.invalidate(ctx)
-                        Socks5Auto.ensure(ctx) { step ->
+                            "مات طريق البوت، أعيد تشغيل Tor المدمج تلقائياً…"))
+                        TorEmbedded.stop()
+                        val torOk = TorEmbedded.ensure(ctx) { step ->
                             bus.emit(ProtoEvent.Step(step))
+                        }
+                        if (!torOk) {
+                            Socks5Auto.invalidate(ctx)
+                            Socks5Auto.ensure(ctx) { step ->
+                                bus.emit(ProtoEvent.Step(step))
+                            }
                         }
                     }
                     delay(3_000)
