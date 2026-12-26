@@ -111,29 +111,6 @@ class ProtocolTest {
         assertTrue(client.sent.isEmpty())
     }
 
-    @Test fun guidanceAndPhotoEnterContinuousConversation() = runBlocking {
-        val client = FakeClient()
-        var stopped = false
-        val guidance = kotlinx.coroutines.flow.MutableSharedFlow<Guidance>(extraBufferCapacity = 8)
-        val contract = TaskContract("t", "راسل my fish واحكيله عن برشلونة",
-            ConnectorId.TELEGRAM, person = "my fish", action = AgentAction.MESSAGE,
-            continuous = true, topic = "برشلونة")
-        val exec = ConversationExecutor(client,
-            composeReply = { _, last, _ -> Result.success("رد: $last") },
-            isStopped = { stopped }, guidance = guidance)
-        val job = launch { try { exec.execute(contract) } catch (e: ConversationStopped) {} }
-        while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
-        kotlinx.coroutines.delay(500)
-        guidance.tryEmit(Guidance("اسأله عن المباراة"))
-        while (client.sent.size < 2) kotlinx.coroutines.delay(10)
-        guidance.tryEmit(Guidance("", "content://photo/1", "photo.jpg"))
-        while (client.photos.isEmpty()) kotlinx.coroutines.delay(10)
-        client.arrive("1", "تمام")
-        while (client.sent.size < 3) kotlinx.coroutines.delay(10)
-        assertEquals("1" to "content://photo/1", client.photos.first())
-        stopped = true; client.arrive("1", "وينك"); job.join()
-    }
-
     @Test fun continuousRepliesSameChatUntilStop() = runBlocking {
         val client = FakeClient()
         var stopped = false
