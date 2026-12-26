@@ -12,32 +12,41 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Accept Android SDK licenses
+      - name: Accept Android SDK licences
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-      - name: Fetch Cairo fonts
+      - name: Restore binary assets from base64 text
         run: |
-          mkdir -p app/src/main/res/font
-          python3 - <<'PY'
-          import re, urllib.request
-          css = urllib.request.urlopen(urllib.request.Request(
-              'https://fonts.googleapis.com/css2?family=Cairo:wght@400;700;900',
-              headers={'User-Agent': 'Mozilla/5.0'})).read().decode()
-          urls = re.findall(r'url\((https://[^)]+\.ttf)\)', css)
-          names = ['cairo_regular.ttf', 'cairo_bold.ttf', 'cairo_black.ttf']
-          assert len(urls) >= 3, urls
-          for name, url in zip(names, urls[:3]):
-              urllib.request.urlretrieve(url, 'app/src/main/res/font/' + name)
-          PY
-      - name: Unit tests
-        run: gradle testDebugUnitTest --stacktrace
-      - name: Assemble debug APK
-        run: gradle assembleDebug --stacktrace
+          set -euo pipefail
+          find assets-base64 -name '*.b64' | while read -r f; do
+            target="${f#assets-base64/}"
+            target="${target%.b64}"
+            mkdir -p "$(dirname "$target")"
+            base64 -d "$f" > "$target"
+          done
+          sha256sum -c assets-base64/SHA256SUMS.txt
+          chmod +x gradlew
+      - name: Restore signing key (same certificate as installed app)
+        env:
+          NEXORA_DEBUG_KEYSTORE_BASE64: ${{ secrets.NEXORA_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NEXORA_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret NEXORA_DEBUG_KEYSTORE_BASE64 is missing; APK would not install as an update."
+            exit 1
+          fi
+          mkdir -p signing
+          echo "$NEXORA_DEBUG_KEYSTORE_BASE64" | base64 -d > signing/debug.keystore
+      - name: Unit tests (official Gradle)
+        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Assemble debug APK (official Gradle)
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: orvea-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: eren-agent-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
