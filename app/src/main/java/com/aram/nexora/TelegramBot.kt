@@ -42,8 +42,10 @@ interface BotTransport {
     suspend fun call(method: String, params: JSONObject): JSONObject
 }
 
-/** HTTPS transport. SOCKS5 / HTTP-web proxy honoured; MTProto cannot
- *  carry Bot API HTTPS and is honestly not applied here. */
+/** Legacy Bot API HTTPS transport, kept only for unit tests. Production
+ *  bot login is TDLib checkAuthenticationBotToken through آرام's saved
+ *  MTProto proxy (TelegramProtocolClient botMode) — never
+ *  api.telegram.org, which is blocked in Iraq. */
 class HttpBotTransport(private val ctx: Context) : BotTransport {
     override suspend fun call(method: String, params: JSONObject): JSONObject =
         withContext(Dispatchers.IO) {
@@ -166,8 +168,7 @@ class TelegramBotClient(
             state
         } catch (e: Exception) {
             setState(LoginState(LoginStage.FAILED,
-                "تعذر اتصال البوت: ${e.message ?: "خطأ شبكة"}. " +
-                    "إن كان تيليغرام محظوراً عندك اضبط بروكسي SOCKS5 أو خادم ويب."))
+                "تعذر اتصال البوت: ${e.message ?: "خطأ شبكة"}."))
             state
         }
     }

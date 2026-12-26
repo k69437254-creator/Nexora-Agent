@@ -351,8 +351,11 @@ class TelegramProtocolClient(
     }
 }
 
+/** MTProto first and default: آرام's actual proxy, and it carries BOTH
+ *  the personal account and the bot (TDLib checkAuthenticationBotToken).
+ *  Its fields are host/port/key only — no username/password. */
 enum class ProxyKind(val arabic: String) {
-    SOCKS5("خادم SOCKS5 وسيط"),
     MTPROTO("خادم MTProto وسيط"),
+    SOCKS5("خادم SOCKS5 وسيط"),
     HTTP("خادم ويب وسيط"),
 }

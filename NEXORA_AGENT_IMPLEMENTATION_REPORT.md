@@ -656,3 +656,6 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
   TDLib itself requires api_id/api_hash once (fields now in the bot
   card too); without them it says so precisely instead of timing out.
 - Tests: exact Azure endpoint request, bot gate (token+api+proxy).
+- 2.2.5: MTProto is the first/default proxy kind (host/port/key only,
+  no username/password); the contradictory "MTProto does not apply to
+  the bot" text is deleted everywhere — the bot uses it via TDLib.
