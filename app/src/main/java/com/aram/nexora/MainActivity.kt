@@ -1545,12 +1545,9 @@ fun SettingsScreen() {
                     lineHeight = 18.sp)
                 Text(TelegramBotLimits.MTPROTO_NOTE, color = Muted, fontSize = 12.sp,
                     lineHeight = 18.sp)
-                Spacer(Modifier.height(8.dp))
-                OrveaField("api_id", tgApiId) { tgApiId = it.filter { c -> c.isDigit() } }
-                OrveaField("api_hash", tgApiHash, password = true) { tgApiHash = it }
                 Text(
-                    "البوت يشتغل لوحده: أجلب وأفحص SOCKS5 تلقائياً وأبدّله إن مات، " +
-                        "دون api_id وapi_hash. الخانتان اختياريتان لطريق MTProto لاحقاً.",
+                    "بس خلّي التوكن وهو يتصل تلقائياً: أجلب وأفحص SOCKS5 " +
+                        "وأبدّله إن مات، دون خيارات بروكسي ودون api_id وapi_hash.",
                     color = Muted, fontSize = 12.sp, lineHeight = 18.sp,
                 )
                 Spacer(Modifier.height(10.dp))
