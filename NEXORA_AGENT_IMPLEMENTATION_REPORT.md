@@ -609,3 +609,7 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - آرام's order same version: key verification result and connection
   status now appear inside the brain card directly under the key
   field / save button, not at the bottom of the settings list.
+- آرام's generalisation same version: EVERY verification/status/error
+  appears inside its own section card (brain, Telegram bot/personal,
+  proxy, WhatsApp, YouTube, Instagram, background) — the shared
+  bottom-of-list status is deleted entirely.

@@ -1365,7 +1365,11 @@ fun SettingsScreen() {
                 "مربوطة: ${SecretStore.youtubeChannelTitle(ctx)}" else ""
         )
     }
-    var status by remember { mutableStateOf("") }
+    // Every verification/status/error appears inside its own card —
+    // never at the bottom of the settings list or in a shared place.
+    var telegramStatus by remember { mutableStateOf("") }
+    var proxyStatus by remember { mutableStateOf("") }
+    var backgroundStatus by remember { mutableStateOf("") }
     var advancedOpen by remember { mutableStateOf(endpoint.isBlank()) }
     val scope = rememberCoroutineScope()
     val loginStates by AppState.loginStates.collectAsState()
@@ -1502,11 +1506,11 @@ fun SettingsScreen() {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     GhostButton("نسخ الاسم EREN AGENT") {
                         clipboard.setText(AnnotatedString("EREN AGENT"))
-                        status = "نُسخ الاسم."
+                        telegramStatus = "نُسخ الاسم."
                     }
                     GhostButton("نسخ eren_agent_bot") {
                         clipboard.setText(AnnotatedString("eren_agent_bot"))
-                        status = "نُسخ اسم المستخدم المقترح."
+                        telegramStatus = "نُسخ اسم المستخدم المقترح."
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1519,7 +1523,7 @@ fun SettingsScreen() {
                     lineHeight = 18.sp)
                 Spacer(Modifier.height(10.dp))
                 GoldButton("حفظ واتصال البوت") {
-                    saveAll(); status = "جارٍ التحقق من البوت…"
+                    saveAll(); telegramStatus = "جارٍ التحقق من البوت…"
                     AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
                 }
             } else {
@@ -1565,10 +1569,17 @@ fun SettingsScreen() {
                     fontWeight = FontWeight.Bold,
                 )
                 else -> GoldButton("حفظ واتصال") {
-                    saveAll(); status = "تم الحفظ."
+                    saveAll(); telegramStatus = "تم الحفظ، جارٍ الاتصال…"
                     AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
                 }
             }
+            }
+            val tgShown = tgLogin?.detail?.takeIf { it.isNotBlank() } ?: telegramStatus
+            if (tgShown.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(tgShown,
+                    color = if (tgLogin?.stage == LoginStage.READY) Green else GoldBright,
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, lineHeight = 19.sp)
             }
         }
 
@@ -1609,7 +1620,12 @@ fun SettingsScreen() {
                 OrveaField("كلمة السر", proxyPass, password = true) { proxyPass = it }
             }
             Spacer(Modifier.height(10.dp))
-            GoldButton("حفظ") { saveAll(); status = "تم حفظ البروكسي." }
+            GoldButton("حفظ") { saveAll(); proxyStatus = "تم حفظ البروكسي." }
+            if (proxyStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(proxyStatus, color = GoldBright, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold)
+            }
         }
 
         PanelCard {
@@ -1700,15 +1716,20 @@ fun SettingsScreen() {
             )
             Spacer(Modifier.height(10.dp))
             GhostButton("استثناء من توفير البطارية") {
-                runCatching {
+                backgroundStatus = runCatching {
                     ctx.startActivity(Intent(
                         android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:" + ctx.packageName)))
-                }
+                    "افتح الإعداد واسمح للتطبيق بالعمل دون تقييد بطارية."
+                }.getOrElse { "تعذر فتح إعداد البطارية من هنا." }
+            }
+            if (backgroundStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(backgroundStatus, color = GoldBright, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold, lineHeight = 19.sp)
             }
         }
 
-        if (status.isNotBlank()) Text(status, color = GoldBright, fontSize = 14.sp)
         val versionName = remember {
             runCatching {
                 ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
