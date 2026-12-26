@@ -79,6 +79,10 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
 
     companion object {
         fun botProxy(ctx: Context): Proxy? {
+            // Automatic SOCKS5 route first (fetched/probed/saved by
+            // Socks5Auto); آرام's manual SOCKS5/HTTP stays as fallback.
+            // His MTProto proxy is never touched by this path.
+            Socks5Auto.saved(ctx)?.let { return Socks5Auto.proxyOf(it) }
             if (!SecretStore.proxyConfigured(ctx)) return null
             val host = SecretStore.socksHost(ctx)
             val port = SecretStore.socksPort(ctx)
@@ -113,6 +117,7 @@ class TelegramBotClient(
     override val events: Flow<ProtoEvent> = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
+    @Volatile private var netFails = 0
     @Volatile private var state = LoginState()
     @Volatile var identity: BotIdentity? = null
         private set
@@ -140,8 +145,18 @@ class TelegramBotClient(
                 "ألصق توكن البوت مرة واحدة من الإعدادات."))
             return state
         }
+        // «هو يشتغل لوحده»: fetch/probe/swap SOCKS5 automatically,
+        // steps live in the bot card, no step from آرام.
+        if (ctx != null) {
+            setState(LoginState(LoginStage.CONNECTING,
+                "أجهّز طريق SOCKS5 تلقائياً للبوت…"))
+            Socks5Auto.ensure(ctx) { step ->
+                setState(LoginState(LoginStage.CONNECTING, step))
+            }
+        }
         return try {
-            val me = transport.call("getMe", JSONObject()).getJSONObject("result")
+            val me = getMeWithRouteRetry()
+            
             if (!me.optBoolean("is_bot")) {
                 setState(LoginState(LoginStage.FAILED, "هذا التوكن ليس توكن بوت."))
                 return state
@@ -168,11 +183,29 @@ class TelegramBotClient(
             state
         } catch (e: Exception) {
             setState(LoginState(LoginStage.FAILED,
-                "تعذر اتصال البوت مباشرة (${e.message ?: "خطأ شبكة"}): " +
-                    "تيليغرام محظور عندك وبروكسي MTProto ما يحمل Bot API. " +
-                    "الطريقان الحقيقيان: api_id وapi_hash مرة واحدة لاحقاً " +
-                    "حتى يتصل البوت عبر MTProto، أو VPN/بروكسي SOCKS5 لهذا الطريق."))
+                "تعذر اتصال البوت الآن (${e.message ?: "خطأ شبكة"}). " +
+                    "أعيد جلب وفحص SOCKS5 تلقائياً بالخلفية دون أي خطوة منك."))
             state
+        }
+    }
+
+    /** getMe is the only Connected proof; on transport failure the
+     *  saved SOCKS5 is dropped and a fresh one is fetched/probed
+     *  automatically, then getMe is retried once. */
+    private suspend fun getMeWithRouteRetry(): JSONObject {
+        try {
+            return transport.call("getMe", JSONObject()).getJSONObject("result")
+        } catch (e: BotApiException) {
+            throw e
+        } catch (e: Exception) {
+            val c = ctx ?: throw e
+            setState(LoginState(LoginStage.CONNECTING,
+                "الطريق الحالي مات، أبدّل SOCKS5 تلقائياً وأعيد التحقق…"))
+            Socks5Auto.invalidate(c)
+            Socks5Auto.ensure(c) { step ->
+                setState(LoginState(LoginStage.CONNECTING, step))
+            } ?: throw e
+            return transport.call("getMe", JSONObject()).getJSONObject("result")
         }
     }
 
@@ -217,7 +250,7 @@ class TelegramBotClient(
         pollJob = scope.launch {
             while (isActive) {
                 try {
-                    pollOnce(timeoutSec = 25)
+                    pollOnce(timeoutSec = 25); netFails = 0
                 } catch (e: BotApiException) {
                     if (e.code == 401 || e.code == 409) {
                         setState(LoginState(LoginStage.FAILED, botErrorText(e)))
@@ -225,6 +258,18 @@ class TelegramBotClient(
                     }
                     delay(3_000)
                 } catch (e: Exception) {
+                    // Proxy died mid-poll: swap it automatically and
+                    // keep polling; آرام does nothing.
+                    netFails++
+                    if (netFails >= 3 && ctx != null) {
+                        netFails = 0
+                        bus.emit(ProtoEvent.Step(
+                            "مات بروكسي البوت، أبدّله تلقائياً…"))
+                        Socks5Auto.invalidate(ctx)
+                        Socks5Auto.ensure(ctx) { step ->
+                            bus.emit(ProtoEvent.Step(step))
+                        }
+                    }
                     delay(3_000)
                 }
             }

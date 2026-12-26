@@ -1549,8 +1549,8 @@ fun SettingsScreen() {
                 OrveaField("api_id", tgApiId) { tgApiId = it.filter { c -> c.isDigit() } }
                 OrveaField("api_hash", tgApiHash, password = true) { tgApiHash = it }
                 Text(
-                    "البوت يتصل عبر TDLib وبروكسيك المحفوظ (MTProto يشتغل هنا)، " +
-                        "وTDLib يشترط api_id وapi_hash مرة واحدة من my.telegram.org.",
+                    "البوت يشتغل لوحده: أجلب وأفحص SOCKS5 تلقائياً وأبدّله إن مات، " +
+                        "دون api_id وapi_hash. الخانتان اختياريتان لطريق MTProto لاحقاً.",
                     color = Muted, fontSize = 12.sp, lineHeight = 18.sp,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -1567,11 +1567,11 @@ fun SettingsScreen() {
                         AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
                         // Hard ceiling on the visible verification state.
                         scope.launch {
-                            kotlinx.coroutines.delay(75_000)
+                            kotlinx.coroutines.delay(150_000)
                             if (telegramStatus.startsWith("جارٍ") &&
                                 tgLogin?.stage != LoginStage.READY) {
                                 telegramStatus =
-                                    "انتهت مهلة التحقق من البوت (٧٥ ثانية). " +
+                                    "انتهت مهلة التحقق من البوت. " +
                                         "تحقق من البروكسي والتوكن وحاول مرة ثانية."
                             }
                         }

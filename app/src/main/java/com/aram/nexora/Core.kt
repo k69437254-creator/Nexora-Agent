@@ -576,8 +576,8 @@ object TelegramBotLimits {
     const val NO_PERSONAL =
         "البوت ما يشوف محادثات حسابك الشخصي، يراسل باسمه فقط من راسله أو أضافه لمجموعة."
     const val MTPROTO_NOTE =
-        "البوت يتصل عبر TDLib نفسه وبروكسيك المحفوظ، فبروكسي MTProto يشتغل وياه " +
-            "وما يحتاج api.telegram.org المحظور."
+        "البوت يشتغل لوحده: يجلب ويفحص SOCKS5 تلقائياً ويبدّله إن مات، " +
+            "والمتصل يثبت فقط بنجاح Bot API فعلي بتوكنك."
     fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean {
         if (stopped || text.isBlank()) return false
         if (chatType == "private") return true

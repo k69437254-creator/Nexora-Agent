@@ -56,6 +56,16 @@ class BotTest {
         b.stop()
     }
 
+    @Test fun socks5ListParsingIsStrictAndDeduped() {
+        val parsed = Socks5Auto.parse(
+            "1.2.3.4:1080\n5.6.7.8:8080 socks5\n1.2.3.4:1080\n" +
+                "999.1.1.1:1080\n9.9.9.9:99999\nno proxy here\n10.0.0.1:443")
+        assertEquals(
+            listOf("1.2.3.4:1080", "5.6.7.8:8080", "10.0.0.1:443"),
+            parsed.map { it.label })
+        assertTrue(Socks5Auto.SOURCES.size >= 4)
+    }
+
     @Test fun incomingStoredAndReplyHasEvidenceId() = runBlocking {
         val t = FakeTransport(); val b = bot(t); b.start()
         t.updates = JSONArray().put(update(1, 42, "سارة", "هلا"))
