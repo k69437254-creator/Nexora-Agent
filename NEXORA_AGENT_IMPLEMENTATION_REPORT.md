@@ -659,3 +659,6 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - 2.2.5: MTProto is the first/default proxy kind (host/port/key only,
   no username/password); the contradictory "MTProto does not apply to
   the bot" text is deleted everywhere — the bot uses it via TDLib.
+- 2.2.6: bot verification stops immediately with a precise in-card
+  message when token/api_id/api_hash/proxy is missing, and the visible
+  verifying state has a hard 75s ceiling — never hangs (live 00:40).

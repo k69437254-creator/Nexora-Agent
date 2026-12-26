@@ -1536,8 +1536,32 @@ fun SettingsScreen() {
                 )
                 Spacer(Modifier.height(10.dp))
                 GoldButton("حفظ واتصال البوت") {
-                    saveAll(); telegramStatus = "جارٍ التحقق من البوت…"
-                    AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
+                    saveAll()
+                    // Immediate, precise stop — never an endless
+                    // «جارٍ التحقق…» (live hang 2026-12-27).
+                    telegramStatus = when {
+                        botToken.isBlank() ->
+                            "ألصق توكن البوت أولاً."
+                        tgApiId.isBlank() || tgApiHash.isBlank() ->
+                            "أدخل api_id وapi_hash هنا أولاً — TDLib يشترطهما " +
+                                "مرة واحدة حتى يتصل البوت عبر بروكسيك MTProto."
+                        !SecretStore.proxyConfigured(ctx) ->
+                            "احفظ بروكسي MTProto أولاً من بطاقة البروكسي."
+                        else -> "جارٍ التحقق من البوت…"
+                    }
+                    if (telegramStatus.startsWith("جارٍ")) {
+                        AgentEngine.connect(ctx, ConnectorId.TELEGRAM)
+                        // Hard ceiling on the visible verification state.
+                        scope.launch {
+                            kotlinx.coroutines.delay(75_000)
+                            if (telegramStatus.startsWith("جارٍ") &&
+                                tgLogin?.stage != LoginStage.READY) {
+                                telegramStatus =
+                                    "انتهت مهلة التحقق من البوت (٧٥ ثانية). " +
+                                        "تحقق من البروكسي والتوكن وحاول مرة ثانية."
+                            }
+                        }
+                    }
                 }
             } else {
             Spacer(Modifier.height(6.dp))
