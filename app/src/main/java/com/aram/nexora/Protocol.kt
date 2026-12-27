@@ -56,6 +56,8 @@ data class ProtoMessage(
     val isAutomaticForward: Boolean = false,
     val replyToSenderChatId: String = "",
     val replyToAutomaticForward: Boolean = false,
+    /** Telegram user id of the sender (profile photo / gender cues). */
+    val senderId: String = "",
 )
 
 sealed interface ProtoEvent {

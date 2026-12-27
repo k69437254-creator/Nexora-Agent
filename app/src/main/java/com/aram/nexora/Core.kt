@@ -841,6 +841,7 @@ data class PendingBotReply(
     val chatKind: String = "private",
     val atMs: Long = 0L,
     val photoFileId: String = "",
+    val senderId: String = "",
 ) {
     val key: String get() = "$chatId:$messageId"
 }
@@ -1200,6 +1201,21 @@ object OwnerCommandPolicy {
         "(?:https?://)?(?:t\\.me|telegram\\.me)/(?:\\+|joinchat/)([A-Za-z0-9_-]{8,})",
         RegexOption.IGNORE_CASE)
 
+    fun isInviteLink(text: String): Boolean = inviteLink.containsMatchIn(text)
+
+    /**
+     * Private invite link from a chat not yet proven آرام's by the
+     * secret code (آرام 2026-12-27): never a random refusal. Both
+     * reasons stated plainly, one step asked, registration then
+     * completes itself on my_chat_member proof.
+     */
+    fun unverifiedInviteReply(botUsername: String): String =
+        // آرام 2026-12-27: لغير آرام «ما أدخل گروبات أني، تريد أنت
+        // ضيفني»؛ وإذا آرام الشخص يجاوبه طبيعي (مسار المالك المثبت).
+        "ما أدخل گروبات أني، تريد أنت ضيفني @" + botUsername +
+            " من داخل الگروب. وإذا أنت آرام، ادزلي الشفرة السرية " +
+            "حتى أثبتك بهاي المحادثة وأجاوبك طبيعي وآخذ أوامرك."
+
     fun parse(text: String): OwnerCommand? {
         val raw = text.trim()
         inviteLink.find(raw)?.let { m ->
@@ -1316,7 +1332,8 @@ object StateCodec {
 
     fun encodePending(items: List<PendingBotReply>): String = items.joinToString("\n") {
         listOf(it.chatId, it.messageId, it.senderName, it.text, it.chatKind,
-            it.atMs.toString(), it.photoFileId).joinToString("\t") { f -> esc(f) }
+            it.atMs.toString(), it.photoFileId, it.senderId)
+            .joinToString("\t") { f -> esc(f) }
     }
 
     fun decodePending(raw: String): List<PendingBotReply> =
@@ -1325,7 +1342,8 @@ object StateCodec {
             if (p.size < 6) null else PendingBotReply(
                 unesc(p[0]), unesc(p[1]), unesc(p[2]), unesc(p[3]), unesc(p[4]),
                 unesc(p[5]).toLongOrNull() ?: 0L,
-                if (p.size > 6) unesc(p[6]) else "")
+                if (p.size > 6) unesc(p[6]) else "",
+                if (p.size > 7) unesc(p[7]) else "")
         }.toList()
 }
 

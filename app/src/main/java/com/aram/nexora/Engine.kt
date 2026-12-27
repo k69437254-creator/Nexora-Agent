@@ -284,7 +284,7 @@ object AgentEngine {
             return
         }
         val pending = PendingBotReply(msg.chatId, msg.id, msg.senderName,
-            msg.text, chatKind, msg.atMs, msg.photoFileId)
+            msg.text, chatKind, msg.atMs, msg.photoFileId, msg.senderId)
         BackgroundState.addPending(ctx, pending)
         drainReplyLane(ctx, bot, msg.chatId)
     }
@@ -405,6 +405,11 @@ object AgentEngine {
                 (if (it.outgoing) "البوت: " else
                     "${IdentityPolicy.displayNameOrNull(it.senderName) ?: "الطرف الثاني"}: ") + it.text
             }
+        val genderNote = if (isOwner) "" else BrainClient.genderNote(
+            ctx, pending.chatId, pending.senderName,
+            historyList.filter { !it.outgoing }.takeLast(6)
+                .joinToString(" ") { it.text } + " " + pending.text,
+            (bot as? TelegramBotClient)?.profilePhotoBytes(pending.senderId))
         val contract = TaskContract("bot-" + pending.key, pending.text,
             ConnectorId.TELEGRAM, person = chat?.title ?: pending.senderName,
             action = AgentAction.REPLY_PERSON, continuous = true)
@@ -428,6 +433,13 @@ object AgentEngine {
             OwnerCommandPolicy.parse(pending.text) else null
         var reply = if (identityReply != null) {
             identityReply
+        } else if (!isOwner && OwnerCommandPolicy.isInviteLink(pending.text)) {
+            // Private invite, unproven chat: explain both reasons,
+            // ask the one step, arm the code challenge — never a
+            // random refusal (آرام 2026-12-27).
+            SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, true)
+            OwnerCommandPolicy.unverifiedInviteReply(
+                (bot as? TelegramBotClient)?.identity?.username.orEmpty())
         } else if (ownerCommand != null) {
             executeOwnerCommand(ctx, bot, ownerCommand)
         } else if (pending.photoFileId.isNotBlank()) {
@@ -453,7 +465,8 @@ object AgentEngine {
         } else if (isOwner) {
             BrainClient.composeOwnerReply(ctx, history, pending.text).getOrNull()
         } else {
-            BrainClient.composeReply(ctx, contract, pending.text, history, identityNote + fatimaNote).getOrNull()
+            BrainClient.composeReply(ctx, contract, pending.text, history,
+                identityNote + fatimaNote + genderNote).getOrNull()
         }
         // No privacy-refusal loop: آرام ordered answering anyone about
         // his known facts. A refusal is replaced by the direct fact.
@@ -558,6 +571,10 @@ object AgentEngine {
             isFatima -> FatimaPolicy.UNVERIFIED_NOTE
             else -> ""
         }
+        val genderNote = if (isOwner) "" else BrainClient.genderNote(
+            ctx, latest.chatId, latest.senderName,
+            batch.joinToString(" ") { it.text },
+            (bot as? TelegramBotClient)?.profilePhotoBytes(latest.senderId))
         val combined = BacklogPolicy.combinedText(batch)
         val contract = TaskContract("bot-batch-" + latest.key, combined,
             ConnectorId.TELEGRAM, person = chat?.title ?: latest.senderName,
@@ -566,7 +583,7 @@ object AgentEngine {
             BrainClient.composeOwnerReply(ctx, history, combined).getOrNull()
         else
             BrainClient.composeReply(ctx, contract, combined, history,
-                identityNote + fatimaNote).getOrNull()
+                identityNote + fatimaNote + genderNote).getOrNull()
         if (!reply.isNullOrBlank() && OwnerFactsPolicy.isPrivacyRefusal(reply)) {
             reply = OwnerFactsPolicy.directFactAnswer(
                 latest.text, latest.messageId.toLongOrNull() ?: 0L)
@@ -695,7 +712,20 @@ object AgentEngine {
         val current = BotTargetRegistry.load(ctx)
             .firstOrNull { it.chatId == target.chatId } ?: target
         if (!current.isChannel) {
-            return "مسجل بگروب ${current.title}. أسولف طبيعي بس من يذكرون اسمي «ايرين» أو يردون على رسالتي."
+            // Privacy mode root (آرام 2026-12-27: added Eren to a
+            // group, mentioned «ايرين», no reply): with BotFather
+            // privacy ON, Telegram never delivers a plain name
+            // mention to the bot — only commands, replies to it and
+            // @username mentions. Admins see everything. Name the
+            // one step plainly; a privacy change needs remove +
+            // re-add to take effect in that group.
+            return "مسجل بگروب ${current.title}. أسولف طبيعي بس من يذكرون اسمي «ايرين» أو يردون على رسالتي. " +
+                if (current.status == "administrator")
+                    "أني مشرف هنا، أشوف الرسائل كلها وأجاوب من ينذكر اسمي."
+                else
+                    "بس انتبه: خصوصية البوت تمنعني أشوف ذكر اسمي «ايرين» بالگروب. " +
+                    "خطوة وحدة: خلّيني مشرف بالگروب، أو روح BotFather وادز /setprivacy واختار البوت ثم Disable، " +
+                    "وبعدها شيلني من الگروب ورجع ضيفني حتى يشتغل التغيير."
         }
         if (!current.present) return "مسجل بقناة ${current.title} بس مو موجود بيها بعد."
         if (!current.canPost) {

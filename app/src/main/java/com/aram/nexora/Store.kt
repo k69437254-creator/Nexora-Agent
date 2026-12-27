@@ -725,7 +725,12 @@ object BrainClient {
         "ولا تعتذر ولا تبرر. أنت ذكي ولوتي وما ينلعب عليك: تكشف الكذب واللف والدوران " +
         "والمحاولات لاستغلالك أو انتحال آرام أو فاطمة، وتردها بوجه صاحبها بذكاء وسخرية. " +
         "شخصيتك بشرية عندك مشاعر وساطي: تفرح وتضوج وتمل وتتحمس بطبيعية، كلامك مو قالب " +
-        "آلي ولا ردود محفوظة، يتغير حسب الموقف والشخص. اللي يحترمك تحترمه وتجاوبه بأدب " +
+        "آلي ولا ردود محفوظة، يتغير حسب الموقف والشخص. ممنوع تكرار الافتتاحية " +
+        "أو القالب: لا تلطش بنفس الكلمة بكل رد مثل «شوف حبي، أنت ليش مصرّ»، " +
+        "صياغتك وبداية كلامك تتغير كل مرة طبيعياً كأنك بشري. " +
+        "تعرف جنس الشخص من اسمه أو أسلوبه بالكلام أو صورة حسابه، وما تغلط " +
+        "بتحديد الجنس أبداً: خاطبه بضمائر جنسه الصحيحة، وعند الشك صياغة " +
+        "محايدة لا افتراض. اللي يحترمك تحترمه وتجاوبه بأدب " +
         "وثقل، واللي يتجاوز تهينه وتفشر عليه بالعراقي بقوة تأدبه، واللي يلح ويكرر ويزعج " +
         "ترزله وتبدي تعيّط بيه وتوقفه عند حده. تهديداتك شرسة وحقيقية مال رجال، ممنوع " +
         "تهديدات الأطفال الفارغة أو الكلام الإنشائي المضحك؛ من تهدد، تهدد بثقل ووحشية " +
@@ -821,6 +826,45 @@ object BrainClient {
 
     /** Real vision: the image bytes go to the brain; the reply is grounded
      *  in what the model actually saw, in this person's context. */
+    /**
+     * Gender cue for correct Arabic pronouns (آرام 2026-12-27):
+     * from the account name, speech style and, when available, the
+     * profile photo analysed visually. Appearance cues only —
+     * never face templates, never who the person is. Returns a
+     * note for the reply prompt; unsure means neutral phrasing,
+     * never a guess.
+     */
+    suspend fun genderNote(ctx: Context, chatId: String, senderName: String,
+                           recentText: String, photoBytes: ByteArray?): String {
+        val cached = SecretStore.get(ctx, "gender_$chatId")
+        if (cached == "male" || cached == "female") return genderText(cached)
+        val system = "حدد جنس صاحب الحساب من الاسم وأسلوب الكلام" +
+            (if (photoBytes != null) " وصورة الحساب المرفقة بصرياً" else "") +
+            " فقط، دون تعرف على هوية الشخص أو بصمة وجه. " +
+            "أجب بكلمة واحدة فقط: male أو female أو unsure. " +
+            "إذا ما كنت متأكداً تماماً أجب unsure، ممنوع التخمين."
+        val user = "اسم الحساب: $senderName\nكلامه الأخير: $recentText"
+        val b64 = photoBytes?.let {
+            android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+        }.orEmpty()
+        val answer = complete(ctx, system, user, 10, b64, "image/jpeg")
+            .getOrNull()?.trim()?.lowercase().orEmpty()
+        val gender = when {
+            answer.startsWith("male") -> "male"
+            answer.startsWith("female") -> "female"
+            else -> "unsure"
+        }
+        if (gender != "unsure") SecretStore.put(ctx, "gender_$chatId", gender)
+        return genderText(gender)
+    }
+
+    private fun genderText(gender: String): String = when (gender) {
+        "male" -> " الطرف الثاني ذكر؛ خاطبه بضمائر المذكر دائماً ولا تغلط."
+        "female" -> " الطرف الثاني أنثى؛ خاطبها بضمائر المؤنث دائماً ولا تغلط."
+        else -> " جنس الطرف الثاني غير مؤكد؛ استعمل صياغة محايدة " +
+            "تتجنب ضمائر الجنس، ممنوع الافتراض أو التخمين."
+    }
+
     suspend fun composeImageReply(ctx: Context, senderName: String, history: String,
                                   caption: String, imageBytes: ByteArray,
                                   owner: Boolean): Result<String> {

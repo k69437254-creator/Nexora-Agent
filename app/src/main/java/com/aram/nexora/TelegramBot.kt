@@ -335,6 +335,26 @@ class TelegramBotClient(
         scope.launch { runCatching { start() } }
     }
 
+    /**
+     * Sender profile photo bytes via Bot API (getUserProfilePhotos
+     * + getFile), for visual gender cues only — never face
+     * templates, never identifying who the person is.
+     */
+    suspend fun profilePhotoBytes(userId: String): ByteArray? {
+        val id = userId.toLongOrNull() ?: return null
+        return runCatching {
+            val photos = transport.call("getUserProfilePhotos",
+                JSONObject().put("user_id", id).put("limit", 1))
+                .getJSONObject("result").optJSONArray("photos")
+                ?: return null
+            if (photos.length() == 0) return null
+            val sizes = photos.getJSONArray(0)
+            val fileId = sizes.getJSONObject(sizes.length() - 1)
+                .optString("file_id")
+            if (fileId.isBlank()) null else transport.downloadFile(fileId)
+        }.getOrNull()
+    }
+
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
     fun currentOffset(): Long = offset
 
@@ -604,6 +624,7 @@ class TelegramBotClient(
             isAutomaticForward = msg.optBoolean("is_automatic_forward"),
             replyToSenderChatId = replySenderChat?.optLong("id")?.toString().orEmpty(),
             replyToAutomaticForward = replyTo?.optBoolean("is_automatic_forward") == true,
+            senderId = from?.optLong("id")?.takeIf { it != 0L }?.toString().orEmpty(),
         )
         rememberChat(chat, proto.text)
         storeMessage(proto)
