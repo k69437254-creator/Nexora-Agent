@@ -850,6 +850,156 @@ object PendingReplyQueue {
  * owner or stranger, with NO privacy refusal. The only things never
  * disclosed are secrets: keys, tokens, passwords, codes.
  */
+/** Reaction emoji chosen by the message's meaning, professionally:
+ *  only when the meaning is clear, never on every message. */
+/** First-conversation self-introduction, once only, heavy varied wording. */
+object IntroPolicy {
+    fun intro(seed: Long): String {
+        val options = listOf(
+            "أني إيرين. مساعد آرام الشخصي، وهو اللي طوّرني. احجي، أسمعك.",
+            "إيرين وياك. أني مساعد آرام أويال الشخصي وهو اللي صنعني وطوّرني. گول شتريد.",
+            "أني إيرين، مساعد آرام الشخصي، وهو مطوّري. لا تضيع وقتي، احجي مباشرة.",
+            "وياك إيرين. مساعد آرام أويال الشخصي، وهو اللي طوّرني. شنو عندك؟",
+        )
+        return options[(((seed % options.size) + options.size) % options.size).toInt()]
+    }
+}
+
+object ReactionPolicy {
+    fun reactionFor(text: String): String? {
+        val q = ContractGuard.normalize(text)
+        return when {
+            listOf("كلب", "حيوان", "غبي", "زباله", "حقير", "انعل", "تفو", "خرا",
+                "كس", "اير", "منيوك", "قحبه").any { it in q } -> "🖕"
+            listOf("احبك", "اعشقك", "حبيبي", "اموت عليك").any { it in q } -> "❤️"
+            listOf("بوسه", "بوسني", "قبلني").any { it in q } -> "😘"
+            listOf("ههه", "هههه", "😂", "ضحكتني", "يموت ضحك").any { it in q } -> "😂"
+            listOf("حزين", "ابكي", "مات", "توفي", "زعلان").any { it in q } -> "😢"
+            listOf("ما يعجبني", "خايس", "مو حلو", "فاشل").any { it in q } -> "👎"
+            listOf("تمام", "اوكي", "ok", "زين", "ماشي", "اتفق").any { it in q } -> "👌"
+            listOf("احسنت", "عاشت ايدك", "ممتاز", "رائع", "بطل").any { it in q } -> "👍"
+            listOf("نار", "اسطوري", "وحش").any { it in q } -> "🔥"
+            else -> null
+        }
+    }
+}
+
+
+/**
+ * Identity is proven, never assumed (آرام 2026-12-27, after the bot
+ * insisted a person who said «لا اني مو آرام» was آرام): a sender is
+ * آرام only when the account name is exactly one of his own account
+ * names, or when they answer his secret code. Denying being آرام, or
+ * claiming to be him from another account, triggers the code
+ * challenge — never insistence on an unproven identity. Everyone else
+ * is addressed by their own account name, and a name with no clear
+ * Arabic/English letters is not used at all.
+ */
+object IdentityPolicy {
+    private val ownerAccountNames = setOf("aram", "arαm", "aram aoyal")
+
+    fun isOwnerAccountName(senderName: String): Boolean {
+        val n = senderName.trim().lowercase().replace(Regex("\\s+"), " ")
+        return n in ownerAccountNames
+    }
+
+    /** The person's own name, only when it has clear Arabic/English letters. */
+    fun displayNameOrNull(senderName: String): String? {
+        val n = senderName.trim().replace(Regex("\\s+"), " ")
+        val hasLetters = n.any { it in 'a'..'z' || it in 'A'..'Z' || it in '\u0600'..'\u06FF' }
+        return if (hasLetters && n.length in 2..40) n else null
+    }
+
+    fun claimsToBeOwner(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("اني ارام", "انا ارام", "اني آرام", "انا آرام",
+            "اني المطور", "انا المطور", "i am aram", "i'm aram", "this is aram")
+            .any { q.contains(ContractGuard.normalize(it)) } &&
+            !deniesBeingOwner(text)
+    }
+
+    fun deniesBeingOwner(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        val explicit = listOf("مو ارام", "مو آرام", "لست ارام", "لست آرام",
+            "اني مو", "انا مو", "not aram", "isn't aram")
+            .any { q.contains(ContractGuard.normalize(it)) } &&
+            (q.contains("ارام") || q.contains("aram"))
+        // «لا اني فاطمة»: stating a different name after being taken
+        // for آرام is a denial too — challenge, never insist.
+        val statesOtherName = (q.startsWith("لا اني ") || q.startsWith("لا انا ")) &&
+            q.split(" ").size <= 4 && !q.contains("ارام")
+        return explicit || statesOtherName
+    }
+
+    fun asksWhoAmI(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("اني منو", "انا منو", "منو اني", "منو انا",
+            "تعرفني", "who am i").any { q.contains(ContractGuard.normalize(it)) }
+    }
+
+    // Salted SHA-256 fingerprint of آرام's secret code only; the code
+    // itself is never written in code, report or memory.
+    private const val CODE_FINGERPRINT =
+        "890a4ee05dfbe593c8276c3beb697875bfe6767fddda1d6b9ddb902fca0c2131"
+
+    fun codeMatches(text: String): Boolean {
+        val western = text.map { c ->
+            when (c) {
+                in '٠'..'٩' -> ('0' + (c - '٠'))
+                in '۰'..'۹' -> ('0' + (c - '۰'))
+                else -> c
+            }
+        }.joinToString("")
+        return Regex("\\d+").findAll(western).any { m ->
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(("eren-owner-code-v1:" + m.value).toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            digest == CODE_FINGERPRINT
+        }
+    }
+
+    fun hasDigits(text: String): Boolean = text.any { it.isDigit() }
+
+    /** Invented identity evidence is forbidden: no digital
+     *  fingerprint, device details or «only you can reach this bot»
+     *  claims. Identity is account name + secret code only. */
+    fun isFabricatedIdentityClaim(reply: String): Boolean {
+        val r = ContractGuard.normalize(reply)
+        return listOf("بصمتك الرقميه", "بصمه رقميه", "تفاصيل جهازك",
+            "بيانات جهازك", "هويتك محفوظه", "ماكو احد غيرك يوصل",
+            "ما يوصل لهذا البوت غيرك", "digital fingerprint",
+            "device details").any { r.contains(ContractGuard.normalize(it)) }
+    }
+
+    /** Same meaning every time, wording never fixed. */
+    fun codeChallenge(seed: Long): String {
+        val options = listOf(
+            "زين، لا أصدّك ولا أكذّبك. أني وآرام عدنا شفرة سرية نعرف بيها بعض. إذا صدگ أنت آرام، شنو هي؟",
+            "ما أبني على كلام. بيني وبين آرام شفرة ما يعرفها غيرنا؛ إذا أنت هو، گولها.",
+            "تمام، نثبتها بالشفرة: أني وآرام متفقين على شفرة سرية. إذا صدگ أنت آرام، شنو الشفرة؟",
+            "حتى أعرفك صدگ، عدنا أني وآرام شفرة سرية بينا. گولها إذا أنت آرام.",
+        )
+        return options[(((seed % options.size) + options.size) % options.size).toInt()]
+    }
+
+    fun whoAmIAnswer(senderName: String, seed: Long): String {
+        val name = displayNameOrNull(senderName)
+        fun pick(vararg o: String) =
+            o[(((seed % o.size) + o.size) % o.size).toInt()]
+        return when {
+            isOwnerAccountName(senderName) -> pick(
+                "اسم حسابك $name، وهذا حساب مطوّري آرام.",
+                "حسابك $name؛ هذا من حسابات آرام، مطوّري.")
+            name != null -> pick(
+                "أنت $name، هيچ اسم حسابك. مو آرام.",
+                "حسب اسم حسابك أنت $name، لا أكثر ولا أقل.")
+            else -> pick(
+                "اسم حسابك ما بيه اسم واضح، فما أسمّيك باسم من عندي.",
+                "حسابك بلا اسم واضح، وأني ما أخترع أسماء للناس.")
+        }
+    }
+}
+
 object OwnerFactsPolicy {
     private val refusalPhrases = listOf(
         "خصوصية", "ما أگدر أخبرك", "لا أستطيع إخبارك", "لا يمكنني إخبارك",
@@ -979,7 +1129,7 @@ object StateCodec {
 
     fun encodePending(items: List<PendingBotReply>): String = items.joinToString("\n") {
         listOf(it.chatId, it.messageId, it.senderName, it.text, it.chatKind,
-            it.atMs.toString()).joinToString("\t") { f -> esc(f) }
+            it.atMs.toString(), it.photoFileId).joinToString("\t") { f -> esc(f) }
     }
 
     fun decodePending(raw: String): List<PendingBotReply> =
@@ -987,6 +1137,7 @@ object StateCodec {
             val p = line.split("\t")
             if (p.size < 6) null else PendingBotReply(
                 unesc(p[0]), unesc(p[1]), unesc(p[2]), unesc(p[3]), unesc(p[4]),
-                unesc(p[5]).toLongOrNull() ?: 0L)
+                unesc(p[5]).toLongOrNull() ?: 0L,
+                if (p.size > 6) unesc(p[6]) else "")
         }.toList()
 }

@@ -793,3 +793,36 @@ own conversation only. versionCode 24, versionName 2.4.3.
 Local tests: BotTest + ProtocolTest + NexoraCoreTest OK (50 tests)
 via kotlinc with stubs for TDLib/MainActivity (Gradle daemon broken
 locally). CI is not phone proof; آرام's live retest judges background.
+
+## 2.4.4 — typing, reactions, first-conversation intro
+
+آرام's additions: active 24h in background answering everyone (the
+2.4.3 system); while writing, «جاري الكتابة» shows to the other
+person only (sendChatAction in their chat, refreshed before send);
+reactions on their messages by meaning (setMessageReaction: 🖕 for
+insult/abuse, ❤️/😘, 👌, 👎, 😂, 😢, 👍, 🔥 — only when meaning is
+clear); first conversation with any person, Eren introduces himself
+once as آرام's personal assistant whom آرام developed, heavy varied
+wording, never repeated (gated on empty per-person memory + no prior
+outgoing message). versionCode 25, versionName 2.4.4.
+
+Identity (same 2.4.4): a sender is آرام only when the account name is
+exactly Aram, Arαm or Aram Aoyal, or the chat answered آرام's secret
+code (only a salted SHA-256 fingerprint is stored; the code itself is
+never written in code, report or memory). The old first-private-chat
+owner claim is removed and its stored value ignored. Everyone else is
+addressed by their own account name; a name with no clear Arabic or
+English letters is not used. Claiming to be آرام from another account,
+or denying it («لا اني مو آرام», «لا اني فاطمة»), triggers the code
+challenge with rotating wording and fixed meaning; «اني منو؟» is
+answered from the account name only. Invented identity evidence
+(digital fingerprint, device details, «only you can reach this bot»)
+is forbidden in persona and filtered out of replies to unverified
+people. Per-person memory is now append-only long-term: every word is
+kept in that person's hidden file across restart and update, and the
+brain is handed the start of the relationship plus recent exchanges.
+Pending replies now also persist the photo file id across process
+death.
+
+Local tests: BotTest + ProtocolTest + NexoraCoreTest OK (50 tests)
+via kotlinc. CI is not phone proof; آرام's live retest judges.

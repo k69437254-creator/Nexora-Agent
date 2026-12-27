@@ -307,4 +307,47 @@ class BackgroundTest {
         assertTrue(OwnerFactsPolicy.asksForSecret("شنو مفتاح API مالته؟"))
         assertTrue(!OwnerFactsPolicy.asksForSecret("منو فاطمة؟"))
     }
+
+    @Test fun identityNeverAssumedOwner() {
+        // Only آرام's own account names count as the owner.
+        assertTrue(IdentityPolicy.isOwnerAccountName("Aram"))
+        assertTrue(IdentityPolicy.isOwnerAccountName("Arαm"))
+        assertTrue(IdentityPolicy.isOwnerAccountName("Aram Aoyal"))
+        assertFalse(IdentityPolicy.isOwnerAccountName("آرام أويال"))
+        assertFalse(IdentityPolicy.isOwnerAccountName("سارة"))
+        assertFalse(IdentityPolicy.isOwnerAccountName("Aram123"))
+        // Addressed by own account name; symbols-only names unused.
+        assertEquals("سارة", IdentityPolicy.displayNameOrNull("سارة"))
+        assertEquals("Sara", IdentityPolicy.displayNameOrNull("Sara"))
+        assertNull(IdentityPolicy.displayNameOrNull("🔥🔥"))
+        assertNull(IdentityPolicy.displayNameOrNull("12345"))
+        // آرام's screenshot: denial and claim both trigger the code.
+        assertTrue(IdentityPolicy.deniesBeingOwner("لا اني مو آرام"))
+        assertTrue(IdentityPolicy.claimsToBeOwner("اني آرام"))
+        assertFalse(IdentityPolicy.claimsToBeOwner("لا اني مو آرام"))
+        assertTrue(IdentityPolicy.asksWhoAmI("اني منو؟"))
+        assertTrue(IdentityPolicy.codeChallenge(1).contains("شفرة"))
+        assertNotEquals(IdentityPolicy.codeChallenge(1), IdentityPolicy.codeChallenge(2))
+        // «اني منو؟» answered from the account name only.
+        assertTrue(IdentityPolicy.whoAmIAnswer("سارة", 0).contains("سارة"))
+        assertTrue(IdentityPolicy.whoAmIAnswer("سارة", 0).contains("مو آرام"))
+        assertTrue(IdentityPolicy.whoAmIAnswer("🔥", 0).contains("ما بيه اسم واضح"))
+        // Wrong codes never match (correct code is never written here).
+        assertFalse(IdentityPolicy.codeMatches("9999"))
+        assertFalse(IdentityPolicy.codeMatches("الشفرة ١٢٣٤"))
+        assertTrue(IdentityPolicy.hasDigits("١٢٣"))
+        // Pending photo survives process death too.
+        val items = listOf(PendingBotReply("1", "10", "سارة", "[صورة]",
+            atMs = 5, photoFileId = "file-abc"))
+        assertEquals(items, StateCodec.decodePending(StateCodec.encodePending(items)))
+    }
+
+    @Test fun reactionsTypingIntroPolicies() {
+        assertEquals("🖕", ReactionPolicy.reactionFor("انت كلب حقير"))
+        assertEquals("❤️", ReactionPolicy.reactionFor("احبك"))
+        assertEquals("👌", ReactionPolicy.reactionFor("تمام اوكي"))
+        assertNull(ReactionPolicy.reactionFor("شنو الأخبار اليوم"))
+        assertTrue(IntroPolicy.intro(0).contains("مساعد آرام"))
+        assertNotEquals(IntroPolicy.intro(0), IntroPolicy.intro(1))
+    }
 }

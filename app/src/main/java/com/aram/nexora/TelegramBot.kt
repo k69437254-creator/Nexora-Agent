@@ -209,6 +209,26 @@ class TelegramBotClient(
 
     fun chatType(chatId: String): String = chatTypes[chatId] ?: "private"
     suspend fun downloadPhoto(fileId: String): ByteArray = transport.downloadFile(fileId)
+
+    /** «جاري الكتابة» shown to the other person only, in their chat. */
+    suspend fun sendTyping(chatId: String) {
+        runCatching {
+            transport.call("sendChatAction", JSONObject()
+                .put("chat_id", chatId.toLongOrNull() ?: chatId)
+                .put("action", "typing"))
+        }
+    }
+
+    /** Real Bot API reaction on their message, by meaning. */
+    suspend fun react(chatId: String, messageId: String, emoji: String) {
+        runCatching {
+            transport.call("setMessageReaction", JSONObject()
+                .put("chat_id", chatId.toLongOrNull() ?: chatId)
+                .put("message_id", messageId.toLongOrNull() ?: 0L)
+                .put("reaction", org.json.JSONArray().put(JSONObject()
+                    .put("type", "emoji").put("emoji", emoji))))
+        }
+    }
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
     fun currentOffset(): Long = offset
 

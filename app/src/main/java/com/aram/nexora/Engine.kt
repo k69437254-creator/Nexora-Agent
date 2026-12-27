@@ -254,7 +254,8 @@ object AgentEngine {
                 chatKind, msg.text, username, AppState.stopLatched.value)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
-        // Owner: آرام by name always wins; else first private chat.
+        // Owner only by آرام's own account name or a code-verified chat;
+        // nobody is assumed آرام (first-chat claim removed).
         val isOwner = chatKind == "private" &&
             SecretStore.claimBotOwnerNamed(ctx, msg.chatId, msg.senderName)
         if (isOwner && IntentRouter.isStop(msg.text)) { stopAll(ctx, ""); return }
@@ -300,20 +301,67 @@ object AgentEngine {
             runCatching { bot.start() }
             if (bot.loginState().stage != LoginStage.READY) return false
         }
+        // «جاري الكتابة» for the other person only + a reaction when
+        // the meaning is clear (🖕 for insult, ❤️/😘, 👌, 👎, …).
+        (bot as? TelegramBotClient)?.let { bc ->
+            bc.sendTyping(pending.chatId)
+            ReactionPolicy.reactionFor(pending.text)?.let { emoji ->
+                bc.react(pending.chatId, pending.messageId, emoji)
+            }
+        }
+        val seed = pending.messageId.toLongOrNull() ?: 0L
+        // Identity is proven, never assumed: claim/denial triggers the
+        // secret-code challenge; «اني منو؟» is answered from the
+        // account name only; no insistence on an unproven identity.
+        var identityReply: String? = null
+        val awaitingCode = SecretStore.identityAwaitingCode(ctx, pending.chatId)
+        when {
+            awaitingCode && IdentityPolicy.codeMatches(pending.text) -> {
+                SecretStore.markVerifiedOwnerChat(ctx, pending.chatId)
+                SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
+                identityReply = listOf(
+                    "تمام، عرفتك. أنت آرام، والشفرة ثبتتها.",
+                    "ثبتت. حياك آرام، الشفرة صحيحة.",
+                    "عرفتك بالشفرة، آرام. احجي، أسمعك.",
+                )[(((seed % 3) + 3) % 3).toInt()]
+            }
+            awaitingCode && IdentityPolicy.hasDigits(pending.text) -> {
+                SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
+                identityReply = "الشفرة غلط. إذن ما أعاملك كآرام، وأجاوبك حسب اسم حسابك فقط."
+            }
+            IdentityPolicy.deniesBeingOwner(pending.text) ||
+                (IdentityPolicy.claimsToBeOwner(pending.text) &&
+                    !IdentityPolicy.isOwnerAccountName(pending.senderName)) -> {
+                SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, true)
+                identityReply = IdentityPolicy.codeChallenge(seed)
+            }
+            IdentityPolicy.asksWhoAmI(pending.text) ->
+                identityReply = IdentityPolicy.whoAmIAnswer(pending.senderName, seed)
+        }
         val isOwner = pending.chatKind == "private" &&
-            SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName)
+            SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName) &&
+            !SecretStore.identityAwaitingCode(ctx, pending.chatId)
         val chat = bot.chats().getOrNull()?.firstOrNull { it.id == pending.chatId }
         val historyList = bot.history(pending.chatId).getOrElse { emptyList() }
         val personMemory = PersonMemory.load(ctx, pending.chatId)
         val history = (if (personMemory.isBlank()) "" else
             "ذاكرة هذا الشخص وحده (لا تخلطها بغيره):\n$personMemory\n") +
             historyList.takeLast(16).joinToString("\n") {
-                (if (it.outgoing) "البوت: " else "${it.senderName}: ") + it.text
+                (if (it.outgoing) "البوت: " else
+                    "${IdentityPolicy.displayNameOrNull(it.senderName) ?: "الطرف الثاني"}: ") + it.text
             }
         val contract = TaskContract("bot-" + pending.key, pending.text,
             ConnectorId.TELEGRAM, person = chat?.title ?: pending.senderName,
             action = AgentAction.REPLY_PERSON, continuous = true)
-        var reply = if (pending.photoFileId.isNotBlank()) {
+        val displayName = IdentityPolicy.displayNameOrNull(pending.senderName)
+        val identityNote = if (isOwner) "" else if (displayName != null)
+            " الطرف الثاني اسمه $displayName حسب اسم حسابه، وهو مو آرام؛ " +
+                "ممنوع تناديه آرام أو تفترضه آرام أو مطوّرك. نادِه باسمه فقط عند الحاجة."
+        else " الطرف الثاني اسم حسابه ما بيه اسم عربي أو إنجليزي واضح، وهو مو آرام؛ " +
+            "جاوبه مباشرة دون ذكر أي اسم، وممنوع تفترضه آرام."
+        var reply = if (identityReply != null) {
+            identityReply
+        } else if (pending.photoFileId.isNotBlank()) {
             // Real vision: download the actual image and let the brain
             // analyse it in this person's context. Never claim to have
             // seen an image that was not downloaded and analysed.
@@ -336,13 +384,19 @@ object AgentEngine {
         } else if (isOwner) {
             BrainClient.composeOwnerReply(ctx, history, pending.text).getOrNull()
         } else {
-            BrainClient.composeReply(ctx, contract, pending.text, history).getOrNull()
+            BrainClient.composeReply(ctx, contract, pending.text, history, identityNote).getOrNull()
         }
         // No privacy-refusal loop: آرام ordered answering anyone about
         // his known facts. A refusal is replaced by the direct fact.
         if (!reply.isNullOrBlank() && OwnerFactsPolicy.isPrivacyRefusal(reply)) {
             reply = OwnerFactsPolicy.directFactAnswer(pending.text, pending.messageId.toLongOrNull() ?: 0L) ?: reply
                 .takeIf { !OwnerFactsPolicy.isPrivacyRefusal(it) }
+        }
+        // No invented identity evidence (fingerprint/device claims):
+        // an unverified person gets the account-name answer only.
+        if (!reply.isNullOrBlank() && !isOwner &&
+            IdentityPolicy.isFabricatedIdentityClaim(reply)) {
+            reply = IdentityPolicy.whoAmIAnswer(pending.senderName, seed)
         }
         if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
             reply = OwnerFactsPolicy.directFactAnswer(pending.text, pending.messageId.toLongOrNull() ?: 0L)
@@ -352,6 +406,15 @@ object AgentEngine {
             AppState.step(ctx, "تعذرت صياغة رد مناسب لـ${pending.senderName}، أعيد المحاولة بالخلفية.")
             return false
         }
+        // First conversation with this person only: introduce himself
+        // once as آرام's personal assistant, never repeated after.
+        val firstConversation = personMemory.isBlank() &&
+            historyList.none { it.outgoing }
+        if (firstConversation && pending.chatKind == "private") {
+            reply = IntroPolicy.intro(
+                pending.messageId.toLongOrNull() ?: 0L) + "\n" + reply
+        }
+        (bot as? TelegramBotClient)?.sendTyping(pending.chatId)
         val sent = bot.sendText(pending.chatId, reply)
         if (sent.isFailure) {
             AppState.step(ctx, "فشل رد البوت على ${pending.senderName}: " +
@@ -680,7 +743,13 @@ object AgentEngine {
                 val executor = ConversationExecutor(
                     client = client,
                     composeReply = { c, last, history ->
-                        BrainClient.composeReply(ctx, c, last, history)
+                        val who = IdentityPolicy.displayNameOrNull(c.person ?: "")
+                        BrainClient.composeReply(ctx, c, last, history,
+                            if (who != null && !IdentityPolicy.isOwnerAccountName(who))
+                                " الطرف الثاني اسمه $who حسب اسم حسابه، وهو مو آرام؛ ممنوع تناديه آرام."
+                            else if (who == null)
+                                " الطرف الثاني بلا اسم واضح، وهو مو آرام؛ جاوبه دون ذكر اسم."
+                            else "")
                     },
                     onStep = { AppState.step(ctx, it) },
                     onSurface = { chat, messages ->
@@ -698,8 +767,8 @@ object AgentEngine {
                     isOwnerChat = { chatId ->
                         contract.connector == ConnectorId.TELEGRAM &&
                             SecretStore.telegramMode(ctx) == TelegramMode.BOT &&
-                            (SecretStore.botOwnerChatId(ctx) == chatId ||
-                                ContractGuard.normalize(contract.person ?: "") == "aram aoyal")
+                            (SecretStore.isVerifiedOwnerChat(ctx, chatId) ||
+                                IdentityPolicy.isOwnerAccountName(contract.person ?: ""))
                     },
                     composeOwnerReply = { _, last, history ->
                         BrainClient.composeOwnerReply(ctx, history, last)

@@ -146,23 +146,32 @@ object SecretStore {
     fun botName(ctx: Context) = get(ctx, "telegram_bot_name")
     fun botUsername(ctx: Context) = get(ctx, "telegram_bot_username")
     fun botOffset(ctx: Context) = get(ctx, "telegram_bot_offset").toLongOrNull() ?: 0L
-    /** Owner (آرام) bot chat: the first private chat with his own bot is
-     *  claimed as the owner once and remembered; he is never a stranger. */
+    /** Owner identity is proven, never assumed: only آرام's own
+     *  account names, or a chat that answered his secret code, count
+     *  as the owner. The old first-private-chat claim (which made any
+     *  first sender «آرام») is gone and its stored value is ignored. */
     fun botOwnerChatId(ctx: Context) = get(ctx, "telegram_bot_owner_chat")
-    fun claimBotOwner(ctx: Context, chatId: String): Boolean {
-        val cur = botOwnerChatId(ctx)
-        if (cur.isNotBlank()) return cur == chatId
-        put(ctx, "telegram_bot_owner_chat", chatId); return true
+    private fun verifiedOwnerChats(ctx: Context): Set<String> =
+        get(ctx, "telegram_bot_verified_owner_chats")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    fun markVerifiedOwnerChat(ctx: Context, chatId: String) {
+        put(ctx, "telegram_bot_verified_owner_chats",
+            (verifiedOwnerChats(ctx) + chatId).joinToString(","))
     }
-    /** آرام by his own name always wins the owner claim, even if a
-     *  stranger reached the bot first and was claimed by mistake. */
-    fun claimBotOwnerNamed(ctx: Context, chatId: String, senderName: String): Boolean {
-        val n = ContractGuard.normalize(senderName)
-        if (n == "aram aoyal" || n == "ارام اويال" || n == "آرام أويال") {
-            if (botOwnerChatId(ctx) != chatId) put(ctx, "telegram_bot_owner_chat", chatId)
-            return true
-        }
-        return claimBotOwner(ctx, chatId)
+    fun isVerifiedOwnerChat(ctx: Context, chatId: String): Boolean =
+        chatId in verifiedOwnerChats(ctx)
+    fun claimBotOwnerNamed(ctx: Context, chatId: String, senderName: String): Boolean =
+        IdentityPolicy.isOwnerAccountName(senderName) ||
+            isVerifiedOwnerChat(ctx, chatId)
+    /** A code challenge is pending for this chat (claim/denial). */
+    fun identityAwaitingCode(ctx: Context, chatId: String): Boolean =
+        chatId in get(ctx, "telegram_bot_identity_awaiting")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    fun setIdentityAwaitingCode(ctx: Context, chatId: String, awaiting: Boolean) {
+        val cur = get(ctx, "telegram_bot_identity_awaiting")
+            .split(",").filter { it.isNotBlank() }.toMutableSet()
+        if (awaiting) cur += chatId else cur -= chatId
+        put(ctx, "telegram_bot_identity_awaiting", cur.joinToString(","))
     }
     fun proxyConfigured(ctx: Context): Boolean {
         if (socksHost(ctx).isBlank() || socksPort(ctx) <= 0) return false
@@ -696,6 +705,8 @@ object BrainClient {
         "تتكلم اللهجة العراقية فقط، ممنوع أي لهجة أخرى نهائياً، وتدمج الفصحى مع العراقية أحياناً بطبيعية. " +
         OWNER_FACTS + " " +
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
+        "ممنوع تخترع دليل هوية: لا بصمة رقمية ولا تفاصيل جهاز ولا «ماكو أحد غيرك يوصل للبوت»؛ " +
+        "الهوية باسم الحساب والشفرة السرية فقط، ولا تصر على هوية غير مثبتة. " +
         "افهم قصد آرام العام بأي صياغة وأخطاء إملائية، ونفّذ بحسم."
 
     /** With آرام himself: cold and decisive, never insulting, never
@@ -754,8 +765,9 @@ object BrainClient {
         }
     }
 
-    suspend fun composeReply(ctx: Context, contract: TaskContract, counterpartLast: String, history: String): Result<String> {
-        val system = PERSONA + " أنت تراسل شخصاً نيابة عن المستخدم داخل ${contract.connector.displayName}. " +
+    suspend fun composeReply(ctx: Context, contract: TaskContract, counterpartLast: String, history: String,
+                             identityNote: String = ""): Result<String> {
+        val system = PERSONA + identityNote + " أنت تراسل شخصاً نيابة عن المستخدم داخل ${contract.connector.displayName}. " +
             "اكتب رداً واحداً طبيعياً مناسباً لآخر رسالة منه، بنفس لغة الشخص، قصيراً وبشرياً، " +
             "بدون ذكر أنك وكيل أو ذكاء اصطناعي إلا إذا سأل مباشرة. " +
             "كن قاسياً وبارداً مع هذا الشخص، لكن ممنوع ادعاء أن آرام مشغول أو رفض توصيل رسالة طلبها آرام. " +
@@ -801,20 +813,28 @@ object PersonMemory {
         return java.io.File(dir, "$digest.txt")
     }
 
+    /** Long-term and fixed: the whole file is kept forever (survives
+     *  restart and update, in app-private storage). For the prompt we
+     *  hand the brain the beginning of the relationship plus the most
+     *  recent exchanges, so nothing said is forgotten or invented. */
     fun load(ctx: Context, chatId: String): String = runCatching {
         val f = file(ctx, chatId)
-        if (f.exists()) f.readText(Charsets.UTF_8).takeLast(4000) else ""
+        if (!f.exists()) "" else {
+            val all = f.readText(Charsets.UTF_8)
+            if (all.length <= 7000) all
+            else all.take(1500) + "\n…\n" + all.takeLast(5500)
+        }
     }.getOrDefault("")
 
     fun remember(ctx: Context, chatId: String, senderName: String,
                  incoming: String, reply: String) {
         runCatching {
             val f = file(ctx, chatId)
-            val prev = if (f.exists()) f.readText(Charsets.UTF_8) else ""
-            val line = "$senderName: ${incoming.replace("\n", " ").take(300)}\n" +
-                "إيرين: ${reply.replace("\n", " ").take(300)}\n"
-            // Keep the newest exchanges only; one person, one file.
-            f.writeText((prev + line).takeLast(6000), Charsets.UTF_8)
+            val who = IdentityPolicy.displayNameOrNull(senderName) ?: "الطرف الثاني"
+            val line = "$who: ${incoming.replace("\n", " ").take(2000)}\n" +
+                "إيرين: ${reply.replace("\n", " ").take(2000)}\n"
+            // Append-only: every word from this person is remembered.
+            f.appendText(line, Charsets.UTF_8)
         }
     }
 }
