@@ -34,4 +34,28 @@ class MonitorConnectionTest {
         store.add(MonitorEvent("in-9-2", 3, "incoming", "Aram Aoyal", "هلا", avatar = "QUJD"))
         assertTrue(store.all().all { it.avatar == "QUJD" })
     }
+
+    @Test fun `ركلة لا تقتل محاولة اتصال جارية على شبكة بطيئة`() {
+        val now = 1_000_000L
+        // غير متصل ومحاولة بدأت قبل 10 ثوانٍ: لا ركلة.
+        assertFalse(KickGate.shouldKick(false, 0, now - 10_000, 0, now))
+        // انقطاع بلا تقدم 40 ثانية: ركلة.
+        assertTrue(KickGate.shouldKick(false, 0, now - 40_000, 0, now))
+        // متصل وحزم حديثة: لا ركلة مهما تغيرت الشبكة.
+        assertFalse(KickGate.shouldKick(true, now - 5_000, now - 60_000, 0, now))
+        // متصل ميت صامتاً 50 ثانية: ركلة، وبفاصل أدنى بين ركلتين.
+        assertTrue(KickGate.shouldKick(true, now - 50_000, now - 60_000, 0, now))
+        assertFalse(KickGate.shouldKick(true, now - 50_000, now - 60_000, now - 5_000, now))
+    }
+    @Test fun `بحث الرسائل بالاسم والنص وتطبيع عربي`() {
+        val events = listOf(
+            MonitorEvent("1", 1, "incoming", "فاطمة", "شلونك"),
+            MonitorEvent("2", 2, "reply", "إيرين", "أني زين"),
+            MonitorEvent("3", 3, "incoming", "Aram", "وين ايرين"),
+        )
+        assertEquals(listOf(0), MonitorSearch.matches(events, "فاطمه"))
+        assertEquals(listOf(1, 2), MonitorSearch.matches(events, "ايرين"))
+        assertEquals(emptyList<Int>(), MonitorSearch.matches(events, ""))
+        assertEquals(emptyList<Int>(), MonitorSearch.matches(events, "برشلونة"))
+    }
 }

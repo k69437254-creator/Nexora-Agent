@@ -64,13 +64,6 @@ class MonitorService : Service(), MonitorConnection.Listener {
                 override fun onAvailable(network: Network) {
                     MonitorConnection.kick()
                 }
-                override fun onCapabilitiesChanged(
-                    network: Network, caps: NetworkCapabilities) {
-                    if (caps.hasCapability(
-                            NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                        MonitorConnection.kick()
-                    }
-                }
                 override fun onLost(network: Network) {
                     MonitorConnection.kick()
                 }
@@ -93,7 +86,7 @@ class MonitorService : Service(), MonitorConnection.Listener {
         watchdogRunning = true
         Thread({
             while (watchdogRunning) {
-                try { Thread.sleep(15_000) } catch (e: InterruptedException) { break }
+                try { Thread.sleep(20_000) } catch (e: InterruptedException) { break }
                 if (!watchdogRunning) break
                 val code = PairingStore.load(this)
                 if (code.isNullOrBlank()) continue

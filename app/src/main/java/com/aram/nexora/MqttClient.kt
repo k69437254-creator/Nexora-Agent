@@ -71,7 +71,7 @@ class MqttClient(
         output = out
 
         // CONNECT
-        writePacket(MqttPackets.connect(clientId, keepAliveSec, cleanSession = false))
+        writePacket(MqttPackets.connect(clientId, keepAliveSec, cleanSession = true))
         val connack = MqttPackets.readPacket(inp)
             ?: throw IOException("انقطع الاتصال قبل CONNACK")
         if (connack.type != MqttPackets.CONNACK) {

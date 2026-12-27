@@ -5,6 +5,39 @@ import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
+/**
+ * بوابة ركلة إعادة الاتصال: الركلة العشوائية كانت تقتل محاولات
+ * الاتصال البطيئة على 3G قبل اكتمالها (تغيّر قدرات الشبكة ومراقب
+ * كل 15 ثانية) فيبقى التطبيق «غير متصل» للأبد رغم سلامة الوسطاء.
+ * الركلة الآن فقط عند موت صامت مثبت أو انقطاع طويل بلا تقدم،
+ * وبفاصل أدنى بين ركلتين.
+ */
+object KickGate {
+    fun shouldKick(
+        connected: Boolean, lastPacketAt: Long, lastProgressAt: Long,
+        lastKickAt: Long, nowMs: Long,
+    ): Boolean {
+        if (nowMs - lastKickAt < 20_000L) return false
+        if (connected) return lastPacketAt > 0L && nowMs - lastPacketAt > 45_000L
+        // غير متصل: لا تقتل محاولة جارية؛ اركل فقط إن لا تقدم منذ 35 ثانية.
+        return nowMs - lastProgressAt > 35_000L
+    }
+}
+
+/** بحث رسائل المراقبة: مطابقة بالاسم والنص، تطبيع عربي خفيف. */
+object MonitorSearch {
+    private fun norm(t: String): String = t.lowercase()
+        .replace('إ','ا').replace('أ','ا').replace('آ','ا')
+        .replace('ة','ه').replace('ى','ي').replace('ؤ','و').replace('ئ','ي')
+    fun matches(events: List<MonitorEvent>, query: String): List<Int> {
+        val q = norm(query.trim())
+        if (q.isEmpty()) return emptyList()
+        return events.indices.filter {
+            norm(events[it].who).contains(q) || norm(events[it].text).contains(q)
+        }
+    }
+}
+
 /** بوابة إشعار: وارد حقيقي جديد فقط، لا رد إيرين ولا snapshot قديم. */
 object NotificationGate {
     fun shouldNotify(event: MonitorEvent, seenIds: Set<String>): Boolean =
@@ -72,6 +105,8 @@ object MonitorConnection {
     @Volatile var lastPacketAt: Long = 0L
         private set
     @Volatile private var kickGeneration = 0
+    @Volatile private var lastProgressAt: Long = System.currentTimeMillis()
+    @Volatile private var lastKickAt: Long = 0L
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -101,6 +136,10 @@ object MonitorConnection {
      * الانتظار وتعيد الاتصال بتراجع يبدأ من الصفر، دون فتح التطبيق.
      */
     fun kick() {
+        val now = System.currentTimeMillis()
+        if (!KickGate.shouldKick(connected, lastPacketAt, lastProgressAt, lastKickAt, now)) return
+        lastKickAt = now
+        lastProgressAt = now
         kickGeneration++
         val current = synchronized(this) { clients.values.toList() }
         current.forEach { runCatching { it.disconnect() } }
@@ -130,8 +169,9 @@ object MonitorConnection {
         var backoffMs = 500L
         while (code == pairingCode) {
             val generationAtStart = kickGeneration
+            lastProgressAt = System.currentTimeMillis()
             val client = MqttClient(
-                host = host, clientId = "eren-mon-$deviceId-${host.hashCode().toString(16)}",
+                host = host, clientId = "eren-mon-$deviceId-${host.hashCode().toString(16)}-${System.currentTimeMillis() % 100000}",
                 keepAliveSec = 20,
             )
             synchronized(this) { clients[host] = client }
@@ -157,8 +197,9 @@ object MonitorConnection {
                 }
             }
             try {
-                client.connectAndSubscribe(eventsTopic, timeoutMs = 8_000)
+                client.connectAndSubscribe(eventsTopic, timeoutMs = 15_000)
                 backoffMs = 500L
+                lastProgressAt = System.currentTimeMillis()
                 lastPacketAt = System.currentTimeMillis()
                 synchronized(this) {
                     connectedHosts.add(host); connected = true

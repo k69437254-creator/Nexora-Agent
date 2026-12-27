@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -32,6 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -466,7 +470,21 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     var draft by remember(code) { mutableStateOf("") }
     var sending by remember(code) { mutableStateOf(false) }
     var sendStatus by remember(code) { mutableStateOf<String?>(null) }
+    var searchOpen by remember(code) { mutableStateOf(false) }
+    var searchQuery by remember(code) { mutableStateOf("") }
+    var searchPos by remember(code) { mutableStateOf(0) }
     val listState = rememberLazyListState()
+    val searchHits = remember(events.size, searchQuery) {
+        MonitorSearch.matches(events, searchQuery)
+    }
+    val highlightIndex = searchHits.getOrNull(
+        if (searchHits.isEmpty()) 0 else searchPos.mod(searchHits.size))
+    val atBottom by remember {
+        derivedStateOf {
+            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            events.isEmpty() || last >= events.size - 2
+        }
+    }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     DisposableEffect(code) {
@@ -488,10 +506,26 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     }
 
     LaunchedEffect(events.size) {
-        if (events.isNotEmpty()) listState.animateScrollToItem(events.size - 1)
+        if (events.isNotEmpty() && !searchOpen) listState.animateScrollToItem(events.size - 1)
+    }
+    // طلب استثناء البطارية مرة واحدة صامتاً (بلا عبارة بالواجهة).
+    LaunchedEffect(Unit) {
+        val prefs = context.getSharedPreferences("eren_monitor", android.content.Context.MODE_PRIVATE)
+        val exempt = runCatching {
+            context.getSystemService(android.os.PowerManager::class.java)
+                .isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrDefault(true)
+        if (!exempt && !prefs.getBoolean("battery_asked", false)) {
+            prefs.edit().putBoolean("battery_asked", true).apply()
+            runCatching {
+                context.startActivity(android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + context.packageName)))
+            }
+        }
     }
 
-    BackHandler(enabled = mode != null) { mode = null }
+    BackHandler(enabled = mode != null || searchOpen) { mode = null; searchOpen = false; searchQuery = "" }
 
     fun send() {
         val text = draft.trim()
@@ -549,16 +583,17 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     onClick = { mode = if (mode == "direct") null else "direct" },
                 )
                 Spacer(Modifier.weight(1f))
-                BatteryPill()
+                IconButton(
+                    onClick = { searchOpen = !searchOpen; if (!searchOpen) searchQuery = "" },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Search, contentDescription = "بحث بالرسائل",
+                        tint = if (searchOpen) GoldBright else Muted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 Spacer(Modifier.width(4.dp))
-                Text(
-                    "الرمز",
-                    color = Muted, fontSize = 12.sp,
-                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                        .clickable { onChangeCode() }
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                )
-                Spacer(Modifier.width(6.dp))
                 Row(
                     Modifier.clip(RoundedCornerShape(50))
                         .background(Bg2.copy(alpha = 0.85f))
@@ -574,12 +609,54 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     Text(
                         if (connected) "LIVE" else "غير متصل",
                         color = if (connected) Green else Red,
-                        fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, softWrap = false,
+                        modifier = Modifier.widthIn(min = 58.dp),
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Line.copy(alpha = 0.6f)))
+            if (searchOpen) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it; searchPos = 0 },
+                        placeholder = { Text("ابحث بالرسائل أو الأسماء…", color = Muted) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Gold, unfocusedBorderColor = Line,
+                            focusedTextColor = Ivory, unfocusedTextColor = Ivory,
+                            focusedContainerColor = Bg2, unfocusedContainerColor = Bg2,
+                            cursorColor = GoldBright,
+                        ),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (searchQuery.isBlank()) "" else
+                            "${if (searchHits.isEmpty()) 0 else searchPos.mod(searchHits.size) + 1}/${searchHits.size}",
+                        color = if (searchHits.isEmpty()) Red else GoldBright,
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, softWrap = false,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    SmallPill(text = "التالي", active = false) {
+                        if (searchHits.isNotEmpty()) {
+                            searchPos = (searchPos + 1).mod(searchHits.size)
+                            scope.launch { listState.animateScrollToItem(searchHits[searchPos]) }
+                        }
+                    }
+                }
+                LaunchedEffect(searchHits, searchOpen) {
+                    if (searchOpen && searchHits.isNotEmpty())
+                        listState.animateScrollToItem(searchHits.first())
+                }
+            }
 
             // البث نفسه: أحداث المحادثات وردود إيرين داخل الإطار.
             if (events.isEmpty()) {
@@ -610,14 +687,37 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.weight(1f).fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(events, key = { it.id.ifEmpty { it.hashCode().toString() } }) { event ->
-                        EventBubble(event)
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(events.size, key = { i -> events[i].id.ifEmpty { "i$i" } }) { i ->
+                            EventBubble(events[i], highlighted = searchOpen && i == highlightIndex)
+                        }
+                    }
+                    if (!atBottom) {
+                        Box(
+                            Modifier.align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 14.dp)
+                                .size(44.dp).clip(CircleShape)
+                                .background(Brush.verticalGradient(listOf(Crimson, Color(0xFF7A5A1E))))
+                                .border(1.dp, Gold, CircleShape)
+                                .clickable {
+                                    scope.launch {
+                                        listState.animateScrollToItem(events.size - 1)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "أحدث رسالة",
+                                tint = Ivory, modifier = Modifier.size(26.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -713,7 +813,7 @@ private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EventBubble(event: MonitorEvent) {
+private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
     val isEren = event.kind in setOf("reply", "voice", "photo", "command_result") ||
         event.who == "إيرين"
     val isSystem = event.kind == "system" || event.kind == "status"
@@ -751,8 +851,9 @@ private fun EventBubble(event: MonitorEvent) {
                         )
                     )
                     .border(
-                        0.9.dp,
-                        if (isEren) Gold.copy(alpha = 0.55f)
+                        if (highlighted) 2.dp else 0.9.dp,
+                        if (highlighted) GoldBright
+                        else if (isEren) Gold.copy(alpha = 0.55f)
                         else Line.copy(alpha = 0.9f),
                         RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp),
                     )
@@ -777,7 +878,8 @@ private fun EventBubble(event: MonitorEvent) {
                     Spacer(Modifier.height(6.dp))
                     MediaAudio(event)
                 }
-                if (event.text.isNotEmpty()) {
+                // البصمة مشغل فقط: ممنوع يظهر نصها/تفريغها معها.
+                if (event.text.isNotEmpty() && event.mediaType != "audio") {
                     Spacer(Modifier.height(4.dp))
                     Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 23.sp)
                 }
@@ -836,57 +938,6 @@ private fun formatTime(ts: Long): String? {
 private fun newClientId(): String {
     val bytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
     return "eren-mon-" + bytes.joinToString("") { "%02x".format(it) }
-}
-
-/** حالة استثناء البطارية الحقيقية؛ الضغط يطلب الاستثناء من النظام. */
-@Composable
-private fun BatteryPill() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var exempt by remember {
-        mutableStateOf(
-            runCatching {
-                context.getSystemService(android.os.PowerManager::class.java)
-                    .isIgnoringBatteryOptimizations(context.packageName)
-            }.getOrDefault(false)
-        )
-    }
-    // طلب تلقائي مرة واحدة عند أول دخول الغرفة بلا استثناء.
-    LaunchedEffect(Unit) {
-        if (!exempt) {
-            val prefs = context.getSharedPreferences("eren_monitor", android.content.Context.MODE_PRIVATE)
-            if (!prefs.getBoolean("battery_asked", false)) {
-                prefs.edit().putBoolean("battery_asked", true).apply()
-                runCatching {
-                    context.startActivity(
-                        android.content.Intent(
-                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            android.net.Uri.parse("package:" + context.packageName),
-                        )
-                    )
-                }
-            }
-        }
-    }
-    Text(
-        if (exempt) "بطارية ✓" else "بطارية ⚠",
-        color = if (exempt) Green else Red, fontSize = 12.sp,
-        modifier = Modifier.clip(RoundedCornerShape(8.dp))
-            .clickable {
-                exempt = runCatching {
-                    context.getSystemService(android.os.PowerManager::class.java)
-                        .isIgnoringBatteryOptimizations(context.packageName)
-                }.getOrDefault(false)
-                if (!exempt) runCatching {
-                    context.startActivity(
-                        android.content.Intent(
-                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            android.net.Uri.parse("package:" + context.packageName),
-                        )
-                    )
-                }
-            }
-            .padding(horizontal = 8.dp, vertical = 5.dp),
-    )
 }
 
 /** صورة بالمحادثة: مصغرة فخمة، والضغط يفتحها كاملة. */
