@@ -789,3 +789,204 @@ object SettingsCopy {
     )
     val allVisible: List<String> get() = sections + fields
 }
+
+/**
+ * Background-resume policy (live failure 2026-12-27: agent worked only
+ * while آرام stayed inside EREN AGENT; leaving the app stopped replies).
+ * Pure decisions, unit-tested; Android mechanics live in Engine.kt.
+ */
+object BackgroundPolicy {
+    /** Polling/connect resume runs whenever configured, even stopped:
+     *  «توقف» stops replies/work, never the ear that hears a new order. */
+    fun shouldResume(configured: Boolean): Boolean = configured
+
+    /** A persisted continuous contract resumes after process death only
+     *  when it was continuous, not stopped, and nothing else is active. */
+    fun shouldResumeContract(contract: TaskContract?, stopped: Boolean,
+                             alreadyActive: Boolean): Boolean =
+        contract != null && contract.continuous && !stopped && !alreadyActive
+
+    /** Auto-reply runs for every person, each in their own context,
+     *  with no order from آرام, until «توقف». An active ordered
+     *  conversation with someone else never blocks another person. */
+    fun shouldAutoReplyPerson(chatType: String, text: String,
+                              botUsername: String, stopped: Boolean): Boolean =
+        TelegramBotLimits.shouldAutoReply(chatType, text, botUsername, stopped)
+}
+
+/** One incoming bot message whose reply is still owed. Persisted before
+ *  composing so process death/background kill never loses the reply. */
+data class PendingBotReply(
+    val chatId: String,
+    val messageId: String,
+    val senderName: String,
+    val text: String,
+    val chatKind: String = "private",
+    val atMs: Long = 0L,
+    val photoFileId: String = "",
+) {
+    val key: String get() = "$chatId:$messageId"
+}
+
+/** Dedupe + per-chat ordering for pending replies (pure). */
+object PendingReplyQueue {
+    fun add(queue: List<PendingBotReply>, item: PendingBotReply): List<PendingBotReply> =
+        if (queue.any { it.key == item.key }) queue else queue + item
+
+    fun remove(queue: List<PendingBotReply>, key: String): List<PendingBotReply> =
+        queue.filterNot { it.key == key }
+
+    /** Next owed reply for one chat, oldest first; chats never mix. */
+    fun nextFor(queue: List<PendingBotReply>, chatId: String): PendingBotReply? =
+        queue.filter { it.chatId == chatId }.minByOrNull { it.atMs }
+
+    fun chatIds(queue: List<PendingBotReply>): List<String> =
+        queue.map { it.chatId }.distinct()
+}
+
+/**
+ * آرام's explicit correction (2026-12-27): «لا عادي خليه يجاوب على
+ * الكل ايشي عني» — answer anyone about the facts he gave the agent,
+ * owner or stranger, with NO privacy refusal. The only things never
+ * disclosed are secrets: keys, tokens, passwords, codes.
+ */
+object OwnerFactsPolicy {
+    private val refusalPhrases = listOf(
+        "خصوصية", "ما أگدر أخبرك", "لا أستطيع إخبارك", "لا يمكنني إخبارك",
+        "معلومات شخصية", "ما أگدر أقول", "لا أستطيع أن أقول",
+        "cannot share", "can't share", "privacy",
+    )
+
+    /** A privacy refusal about آرام's known facts is always wrong now. */
+    fun isPrivacyRefusal(reply: String): Boolean {
+        val r = ContractGuard.normalize(reply)
+        return refusalPhrases.any { r.contains(ContractGuard.normalize(it)) }
+    }
+
+    /** Deterministic direct answer for the facts آرام gave, used when
+     *  the brain refuses on privacy grounds — no refusal loop, ever. */
+    fun directFactAnswer(question: String, seed: Long = 0): String? {
+        val q = ContractGuard.normalize(question)
+        fun pick(vararg options: String): String =
+            options[(((seed % options.size) + options.size) % options.size).toInt()]
+        if ((q.contains("كم بنيه") || q.contains("كم وحده") || q.contains("كم بنت") ||
+                q.contains("شكد بنات") || q.contains("نسوان")) && q.contains("ارام")) {
+            return pick(
+                "آرام ما يدور نسوان. ملتهي بشغله وحياته الخاصة، ومكتفي بسمچته.",
+                "وحدة بس: سمچته فاطمة. آرام ما عنده وقت للنسوان، شغله وحياته آخذين كل وقته.",
+                "آرام مكتفي بسمچته، وما يدور غيرها. ملتهي بالشغل وبحياته الخاصة.",
+            )
+        }
+        return when {
+            q.contains("سمچتي") || q.contains("سمجتي") ->
+                pick(
+                    "سمچتي هي فاطمة، حبيبة آرام البصراوية، وهو يسميها هيچ.",
+                    "سمچته يعني فاطمة. هيچ يناديها آرام.",
+                )
+            q.contains("فاطمه") || q.contains("حبيبه") || q.contains("حبيبته") ->
+                pick(
+                    "فاطمة بصراوية، آرام يسميها سمچتي. دوم تنكد عليه وتصدع راسه وما تحترم كلامه، " +
+                        "لاطشة بالگروبات وتسهر، وصديقاتها يصفهن بأنهن توكسك وزبايل.",
+                    "حبيبته فاطمة من البصرة، ويناديها سمچتي. على كلامه تنكد عليه، لاطشة بالگروبات وتسهر، " +
+                        "وصديقاتها توكسك.",
+                )
+            q.contains("عمر") || q.contains("شكد عمره") ->
+                "عمر آرام 25 سنة."
+            q.contains("ناصريه") || q.contains("منين") || q.contains("وين ساكن") ->
+                "آرام من الناصرية."
+            q.contains("يكره") || q.contains("ما يحب") ->
+                pick(
+                    "آرام يكره ريال مدريد، والبصرة، ومرگة الشجر، والصيف، والأغبياء.",
+                    "قائمة كرهه واضحة: ريال مدريد، البصرة، مرگة الشجر، الصيف، والأغبياء.",
+                )
+            q.contains("بصره") || q.contains("بصراوي") ->
+                "آرام يكره أهل البصرة، وفاطمة حبيبته بصراوية."
+            q.contains("مهنه") || q.contains("شغله") || q.contains("مبرمج") ->
+                "آرام مبرمج محترف."
+            q.contains("اسم") && q.contains("ارام") ->
+                "اسمه آرام أويال، عمره 25، من الناصرية، مبرمج محترف."
+            q.contains("بوبي") || q.contains("قط") ->
+                "عند آرام قط أسود اسمه بوبي."
+            q.contains("برشلونه") || q.contains("فريق") ->
+                "آرام يحب برشلونة."
+            q.contains("gta") || q.contains("لعبه") || q.contains("يلعب") ->
+                "آرام ينتظر GTA 6 ويحب اللعب."
+            q.contains("عزله") || q.contains("اختلاط") || q.contains("يطلع") ->
+                "آرام يحب العزلة ويكره الاختلاط، وما يطلع إلا للضرورة."
+            q.contains("برمجه") || q.contains("ظلام") ->
+                "آرام يحب البرمجة والظلام."
+            q.contains("مطور") || q.contains("طورك") || q.contains("صاحبك") ->
+                "مطوّري وصاحب أمري آرام أويال، Aram Aoyal."
+            else -> null
+        }
+    }
+
+    /** Secrets are the single hard boundary for every asker. */
+    fun asksForSecret(text: String): Boolean {
+        val t = ContractGuard.normalize(text)
+        return listOf("توكن", "مفتاح api", "api key", "كلمه السر", "كلمه المرور",
+            "رمز التحقق", "password", "token", "secret")
+            .any { t.contains(ContractGuard.normalize(it)) }
+    }
+}
+
+/** Lossless line codec for persisted contract/pending state (pure). */
+object StateCodec {
+    private fun esc(s: String?): String = (s ?: "")
+        .replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+    private fun unesc(s: String): String {
+        val out = StringBuilder(); var i = 0
+        while (i < s.length) {
+            if (s[i] == '\\' && i + 1 < s.length) {
+                when (s[i + 1]) {
+                    'n' -> { out.append('\n'); i += 2 }
+                    't' -> { out.append('\t'); i += 2 }
+                    '\\' -> { out.append('\\'); i += 2 }
+                    else -> { out.append(s[i]); i++ }
+                }
+            } else { out.append(s[i]); i++ }
+        }
+        return out.toString()
+    }
+    private fun opt(s: String): String? = unesc(s).ifBlank { null }
+
+    fun encodeContract(c: TaskContract): String = listOf(
+        c.id, c.originalOrder, c.connector.name, c.person ?: "", c.message ?: "",
+        c.action, c.continuous.toString(), c.query ?: "", c.topic ?: "",
+        c.title ?: "", c.description ?: "", c.privacy ?: "",
+        c.attachmentUri ?: "", c.attachmentName ?: "",
+        c.explicitOpenApp.toString(), c.openInbox.toString(),
+        c.replyToPerson.toString(), c.createdAtMs.toString(),
+    ).joinToString("\t") { esc(it) }
+
+    fun decodeContract(raw: String): TaskContract? {
+        if (raw.isBlank()) return null
+        val p = raw.split("\t")
+        if (p.size < 18) return null
+        val connector = runCatching { ConnectorId.valueOf(unesc(p[2])) }.getOrNull()
+            ?: return null
+        return TaskContract(
+            id = unesc(p[0]), originalOrder = unesc(p[1]), connector = connector,
+            person = opt(p[3]), message = opt(p[4]), action = unesc(p[5]),
+            continuous = unesc(p[6]).toBoolean(), query = opt(p[7]),
+            topic = opt(p[8]), title = opt(p[9]), description = opt(p[10]),
+            privacy = opt(p[11]), attachmentUri = opt(p[12]),
+            attachmentName = opt(p[13]), explicitOpenApp = unesc(p[14]).toBoolean(),
+            openInbox = unesc(p[15]).toBoolean(), replyToPerson = unesc(p[16]).toBoolean(),
+            createdAtMs = unesc(p[17]).toLongOrNull() ?: 0L,
+        )
+    }
+
+    fun encodePending(items: List<PendingBotReply>): String = items.joinToString("\n") {
+        listOf(it.chatId, it.messageId, it.senderName, it.text, it.chatKind,
+            it.atMs.toString()).joinToString("\t") { f -> esc(f) }
+    }
+
+    fun decodePending(raw: String): List<PendingBotReply> =
+        raw.lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 6) null else PendingBotReply(
+                unesc(p[0]), unesc(p[1]), unesc(p[2]), unesc(p[3]), unesc(p[4]),
+                unesc(p[5]).toLongOrNull() ?: 0L)
+        }.toList()
+}

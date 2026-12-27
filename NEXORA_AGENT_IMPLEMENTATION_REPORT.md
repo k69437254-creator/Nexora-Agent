@@ -748,3 +748,48 @@ small in the corner. versionCode 23, versionName 2.4.2.
 Local tests: BotTest + StateSyncTest + ProtocolTest OK (25 tests)
 via kotlinc (Gradle daemon broken locally). CI is not phone proof;
 آرام's live retest judges.
+
+## 2.4.3 — background system, answer everyone, owner facts, vision, per-person memory
+
+Live result on آرام's phone (2026-12-27 04:21 Asia/Baghdad): 2.4.2
+works — real continuous bot conversation, correct replies, broadcast
+shows it — but only while inside the app: «اذا اغادر التطبيق يتوقف».
+
+Root causes: engine scope was Dispatchers.Main (tied to UI lifecycle);
+foreground service was not sticky/resilient (no wakelock, no heartbeat,
+task removal killed work, stop button killed the service); no watchdog
+to re-raise it after process death; continuous contract and owed bot
+replies lived only in memory; battery exemption never requested.
+
+Fix as one system: engine on Dispatchers.Default; sticky foreground
+service with partial WakeLock, 60s heartbeat re-ensuring bot polling,
+owed replies and saved contract, onTaskRemoved re-raise, onDestroy
+AlarmManager restart, stop button latches work but keeps the service
+listening; WorkManager watchdog (15min periodic + 1min one-shot) and
+boot/update receiver re-raise it; ErenApplication manual WorkManager
+init (startup provider stays removed); battery exemption requested
+once; persisted BackgroundState (stop latch, continuous contract, owed
+replies) survives process death; resume never re-sends the opening
+message or photo. Honest limit: force-stop from phone settings stops
+everything until آرام opens the app again — Android allows nothing else.
+
+آرام's additions in the same batch: anyone who messages the bot is
+answered continuously, each in their own context, in background,
+without an order, until «توقف» (per-chat sequential lanes, parallel
+across people, owed replies persisted before composing, deduped);
+he ordered answering ANYONE about his known facts («لا عادي خليه
+يجاوب على الكل ايشي عني») — no privacy refusal to him or others,
+secrets/keys/tokens only withheld; facts updated (آرام أويال, 25,
+الناصرية, professional programmer, Barcelona, hates أهل البصرة/ريال
+مدريد/مرگة الشجر/الصيف/الأغبياء, فاطمة البصراوية «سمچتي»…), answered
+only as asked, phrasing rotated, heavy/cold/strong, defends آرام and
+swears back in Iraqi at the same level when he is insulted, «كم بنية
+بحياته» → مكتفي بسمچته; real vision — any photo from any sender is
+downloaded (via Tor) and analysed by the brain in that person's
+context, never claimed seen without analysis; hidden per-person
+memory file (code only, no UI) grounds each person's replies in their
+own conversation only. versionCode 24, versionName 2.4.3.
+
+Local tests: BotTest + ProtocolTest + NexoraCoreTest OK (50 tests)
+via kotlinc with stubs for TDLib/MainActivity (Gradle daemon broken
+locally). CI is not phone proof; آرام's live retest judges background.

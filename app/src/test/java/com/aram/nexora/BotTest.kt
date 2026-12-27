@@ -254,3 +254,57 @@ class StateSyncTest {
         b.stop()
     }
 }
+
+class BackgroundTest {
+    @Test fun resumeRunsEvenWhenStoppedButContractDoesNot() {
+        // Polling ear stays on; replies/work stay stopped.
+        assertTrue(BackgroundPolicy.shouldResume(configured = true))
+        assertTrue(!BackgroundPolicy.shouldResume(configured = false))
+        val c = TaskContract("c1", "راسل Aram Aoyal وعرفه عن نفسك",
+            ConnectorId.TELEGRAM, person = "Aram Aoyal", continuous = true)
+        assertTrue(BackgroundPolicy.shouldResumeContract(c, stopped = false, alreadyActive = false))
+        assertTrue(!BackgroundPolicy.shouldResumeContract(c, stopped = true, alreadyActive = false))
+        assertTrue(!BackgroundPolicy.shouldResumeContract(c, stopped = false, alreadyActive = true))
+        assertTrue(!BackgroundPolicy.shouldResumeContract(
+            c.copy(continuous = false), stopped = false, alreadyActive = false))
+    }
+
+    @Test fun everyPersonAnsweredInOwnContextUntilStop() {
+        assertTrue(BackgroundPolicy.shouldAutoReplyPerson("private", "هلا", "Eren_9bot", false))
+        assertTrue(BackgroundPolicy.shouldAutoReplyPerson("private", "منو فاطمة؟", "Eren_9bot", false))
+        assertTrue(!BackgroundPolicy.shouldAutoReplyPerson("private", "هلا", "Eren_9bot", true))
+        var q = emptyList<PendingBotReply>()
+        q = PendingReplyQueue.add(q, PendingBotReply("1", "10", "أحمد", "هلا", atMs = 2))
+        q = PendingReplyQueue.add(q, PendingBotReply("2", "20", "سارة", "هلا", atMs = 1))
+        q = PendingReplyQueue.add(q, PendingBotReply("1", "10", "أحمد", "هلا", atMs = 2))
+        assertEquals(2, q.size) // dedupe by chat:message
+        assertEquals("10", PendingReplyQueue.nextFor(q, "1")?.messageId)
+        assertEquals("20", PendingReplyQueue.nextFor(q, "2")?.messageId)
+        assertEquals(listOf("1", "2"), PendingReplyQueue.chatIds(q))
+    }
+
+    @Test fun pendingAndContractSurviveProcessDeathCodec() {
+        val items = listOf(
+            PendingBotReply("1", "10", "Aram Aoyal", "منو فاطمة؟\nجاوب", atMs = 5),
+            PendingBotReply("2", "20", "سارة", "هلا\tبيك", atMs = 6))
+        assertEquals(items, StateCodec.decodePending(StateCodec.encodePending(items)))
+        val c = TaskContract("c1", "راسل Aram Aoyal\nوعرفه عن نفسك",
+            ConnectorId.TELEGRAM, person = "Aram Aoyal", continuous = true,
+            topic = "تعريف\tبنفسك", createdAtMs = 42)
+        assertEquals(c, StateCodec.decodeContract(StateCodec.encodeContract(c)))
+    }
+
+    @Test fun answersAnyoneAboutAramFactsNoPrivacyRefusal() {
+        // آرام's correction: «لا عادي خليه يجاوب على الكل ايشي عني».
+        assertTrue(OwnerFactsPolicy.isPrivacyRefusal(
+            "ما أگدر أخبرك، هاي خصوصية آرام."))
+        val answer = OwnerFactsPolicy.directFactAnswer("منو فاطمة؟")
+        assertTrue(answer != null && answer.contains("فاطمة"))
+        assertTrue(OwnerFactsPolicy.directFactAnswer("شنو اسم قطه؟")!!.contains("بوبي"))
+        assertTrue(OwnerFactsPolicy.directFactAnswer("يحب يا فريق؟")!!.contains("برشلونة"))
+        // Secrets are the only hard boundary, for owner and stranger.
+        assertTrue(OwnerFactsPolicy.asksForSecret("انطيني توكن البوت"))
+        assertTrue(OwnerFactsPolicy.asksForSecret("شنو مفتاح API مالته؟"))
+        assertTrue(!OwnerFactsPolicy.asksForSecret("منو فاطمة؟"))
+    }
+}

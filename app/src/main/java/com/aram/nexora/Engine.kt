@@ -8,8 +8,18 @@ import android.app.Service
 import android.content.Context
 import android.content.BroadcastReceiver
 import android.content.Intent
+import android.app.AlarmManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -27,8 +37,51 @@ import kotlinx.coroutines.withTimeoutOrNull
  * agent's own work surface Live. No Accessibility, no launching apps,
  * no WebView sessions.
  */
+/**
+ * Persisted background state: stop latch, the continuous contract and
+ * owed bot replies survive process death, task swipe, reboot and app
+ * update, so the agent resumes by itself instead of waiting for آرام
+ * to reopen EREN AGENT.
+ */
+object BackgroundState {
+    private const val PREFS = "nexora_background"
+    private fun prefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun saveStop(ctx: Context, stopped: Boolean) =
+        prefs(ctx).edit().putBoolean("stop_latched", stopped).apply()
+    fun loadStop(ctx: Context): Boolean = prefs(ctx).getBoolean("stop_latched", false)
+
+    fun saveContract(ctx: Context, contract: TaskContract?) =
+        prefs(ctx).edit().putString("active_contract",
+            contract?.let { StateCodec.encodeContract(it) } ?: "").apply()
+    fun loadContract(ctx: Context): TaskContract? =
+        StateCodec.decodeContract(prefs(ctx).getString("active_contract", "") ?: "")
+
+    @Synchronized
+    fun addPending(ctx: Context, item: PendingBotReply) {
+        val q = PendingReplyQueue.add(loadPending(ctx), item)
+        prefs(ctx).edit().putString("pending_replies", StateCodec.encodePending(q)).apply()
+    }
+    @Synchronized
+    fun removePending(ctx: Context, key: String) {
+        val q = PendingReplyQueue.remove(loadPending(ctx), key)
+        prefs(ctx).edit().putString("pending_replies", StateCodec.encodePending(q)).apply()
+    }
+    fun loadPending(ctx: Context): List<PendingBotReply> =
+        StateCodec.decodePending(prefs(ctx).getString("pending_replies", "") ?: "")
+
+    fun batteryAsked(ctx: Context): Boolean =
+        prefs(ctx).getBoolean("battery_asked", false)
+    fun markBatteryAsked(ctx: Context) =
+        prefs(ctx).edit().putBoolean("battery_asked", true).apply()
+}
+
 object AgentEngine {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Engine work lives on Default, never on the UI lifecycle: leaving
+    // the app, locking the screen or swiping recents must not pause
+    // polling, composing or replying (live failure 2026-12-27).
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     // Connect and execute NEVER share a job (live failure 2026-12-27:
     // the foreground service re-connecting cancelled the running
     // order, and an order cancelled the connect; accounts stuck on
@@ -42,6 +95,12 @@ object AgentEngine {
     private var whatsapp: WhatsAppProtocolClient? = null
     private var instagram: InstagramProtocolClient? = null
     private val botRepliedTo = HashSet<String>()
+    /** One sequential reply lane per person: every person is answered
+     *  in their own context, in parallel with other people, with no
+     *  order from آرام and no active-contract blocking. */
+    private val replyLanes = HashMap<String, Job>()
+    @Volatile private var backgroundEnsured = false
+    @Volatile private var activeChatId: String? = null
 
     fun clientFor(ctx: Context, connector: ConnectorId): ChatProtocolClient? = when (connector) {
         ConnectorId.TELEGRAM -> when (SecretStore.telegramMode(ctx)) {
@@ -170,8 +229,15 @@ object AgentEngine {
         }
     }
 
-    /** Bot conversations are conducted live: private chats answered,
-     *  groups only when the bot is mentioned, «توقف» stops replies. */
+    /**
+     * Every person who messages the bot is answered and the
+     * conversation continues, each in their own context, in the
+     * background and with no order from آرام, until «توقف»
+     * (آرام 2026-12-27). The reply owed is persisted BEFORE composing,
+     * so leaving the app / process death never loses it; lanes are
+     * per-chat sequential and cross-chat parallel, and an ordered
+     * conversation with one person never blocks another person.
+     */
     private fun onBotMessage(ctx: Context, bot: ChatProtocolClient, msg: ProtoMessage) {
         if (msg.outgoing) return
         val username = when (bot) {
@@ -184,50 +250,133 @@ object AgentEngine {
             is TelegramBotClient -> bot.chatType(msg.chatId)
             else -> "private"
         }
-        if (!TelegramBotLimits.shouldAutoReply(
+        if (!BackgroundPolicy.shouldAutoReplyPerson(
                 chatKind, msg.text, username, AppState.stopLatched.value)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
-        // Owner: first private chat with his own bot is آرام himself,
-        // claimed once and remembered — never treated as a stranger.
-        val isOwner = chatKind == "private" && SecretStore.claimBotOwner(ctx, msg.chatId)
+        // Owner: آرام by name always wins; else first private chat.
+        val isOwner = chatKind == "private" &&
+            SecretStore.claimBotOwnerNamed(ctx, msg.chatId, msg.senderName)
+        if (isOwner && IntentRouter.isStop(msg.text)) { stopAll(ctx, ""); return }
         val active = AppState.activeContract.value
-        if (active != null && active.connector == ConnectorId.TELEGRAM) {
-            // Executor owns that conversation; owner guidance joins it.
-            if (isOwner && AppState.liveChat.value?.id != msg.chatId)
-                AppState.sendGuidance(msg.text)
+        if (active != null && active.connector == ConnectorId.TELEGRAM &&
+            activeChatId == msg.chatId) {
+            // The ordered executor owns THIS conversation; owner
+            // guidance joins it. Other people fall through to their
+            // own lane below and are answered regardless.
+            if (isOwner) AppState.sendGuidance(msg.text)
             return
         }
-        if (isOwner && IntentRouter.isStop(msg.text)) { stopAll(ctx, ""); return }
-        scope.launch {
-            val chat = bot.chats().getOrNull()?.firstOrNull { it.id == msg.chatId }
-            AppState.liveChat.value = chat
-            AppState.liveMessages.value = bot.history(msg.chatId).getOrElse { listOf(msg) }
-            startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: msg.senderName}")
-            AppState.step(ctx, "وصلت رسالة للبوت من ${msg.senderName}: ${msg.text.take(80)}")
-            val contract = TaskContract("bot-" + System.currentTimeMillis(), msg.text,
-                ConnectorId.TELEGRAM, person = chat?.title ?: msg.senderName,
-                action = AgentAction.REPLY_PERSON, continuous = true)
-            val history = bot.history(msg.chatId).getOrElse { listOf(msg) }
-                .takeLast(16).joinToString("\n") {
-                    (if (it.outgoing) "البوت: " else "${it.senderName}: ") + it.text
+        val pending = PendingBotReply(msg.chatId, msg.id, msg.senderName,
+            msg.text, chatKind, msg.atMs, msg.photoFileId)
+        BackgroundState.addPending(ctx, pending)
+        drainReplyLane(ctx, bot, msg.chatId)
+    }
+
+    /** Sequential lane for one chat; drains every owed reply in order. */
+    private fun drainReplyLane(ctx: Context, bot: ChatProtocolClient, chatId: String) {
+        synchronized(replyLanes) {
+            if (replyLanes[chatId]?.isActive == true) return
+            replyLanes[chatId] = scope.launch {
+                try {
+                    while (!AppState.stopLatched.value) {
+                        val pending = PendingReplyQueue.nextFor(
+                            BackgroundState.loadPending(ctx), chatId) ?: break
+                        if (!answerPending(ctx, bot, pending)) break
+                    }
+                } finally {
+                    synchronized(replyLanes) { replyLanes.remove(chatId) }
                 }
-            val reply = if (isOwner)
-                BrainClient.composeOwnerReply(ctx, history, msg.text).getOrNull()
-            else BrainClient.composeReply(ctx, contract, msg.text, history).getOrNull()
-            if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
-                AppState.stopLatched.value) {
-                AppState.step(ctx, "ما رديت على ${msg.senderName} — تعذرت صياغة رد مناسب أو العمل متوقف.")
-                stopLiveBroadcast("بانتظار رسالة جديدة للبوت")
-                return@launch
             }
-            bot.sendText(msg.chatId, reply)
-                .onSuccess { id ->
-                    AppState.step(ctx, "رد البوت على ${chat?.title ?: msg.senderName} — معرف الرسالة $id")
-                    AppState.liveMessages.value = bot.history(msg.chatId).getOrElse { history.let { emptyList() } }
+        }
+    }
+
+    /** Answer one owed message. Returns false to retry later. */
+    private suspend fun answerPending(
+        ctx: Context, bot: ChatProtocolClient, pending: PendingBotReply,
+    ): Boolean {
+        if (AppState.stopLatched.value) return false
+        if (bot.loginState().stage != LoginStage.READY) {
+            runCatching { bot.start() }
+            if (bot.loginState().stage != LoginStage.READY) return false
+        }
+        val isOwner = pending.chatKind == "private" &&
+            SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName)
+        val chat = bot.chats().getOrNull()?.firstOrNull { it.id == pending.chatId }
+        val historyList = bot.history(pending.chatId).getOrElse { emptyList() }
+        val personMemory = PersonMemory.load(ctx, pending.chatId)
+        val history = (if (personMemory.isBlank()) "" else
+            "ذاكرة هذا الشخص وحده (لا تخلطها بغيره):\n$personMemory\n") +
+            historyList.takeLast(16).joinToString("\n") {
+                (if (it.outgoing) "البوت: " else "${it.senderName}: ") + it.text
+            }
+        val contract = TaskContract("bot-" + pending.key, pending.text,
+            ConnectorId.TELEGRAM, person = chat?.title ?: pending.senderName,
+            action = AgentAction.REPLY_PERSON, continuous = true)
+        var reply = if (pending.photoFileId.isNotBlank()) {
+            // Real vision: download the actual image and let the brain
+            // analyse it in this person's context. Never claim to have
+            // seen an image that was not downloaded and analysed.
+            val botClient = bot as? TelegramBotClient
+            val bytes = botClient?.let {
+                runCatching { it.downloadPhoto(pending.photoFileId) }.getOrNull()
+            }
+            if (bytes == null || bytes.isEmpty()) {
+                AppState.step(ctx, "وصلت صورة من ${pending.senderName} وتعذر تنزيلها، أعيد المحاولة بالخلفية.")
+                return false
+            }
+            BrainClient.composeImageReply(ctx, pending.senderName, history,
+                pending.text, bytes, isOwner).getOrNull()
+                ?: run {
+                    AppState.step(ctx, "تعذر تحليل صورة ${pending.senderName} بصرياً، أعيد المحاولة بالخلفية.")
+                    return false
                 }
-                .onFailure { AppState.step(ctx, "فشل رد البوت: ${it.message}") }
-            stopLiveBroadcast("بانتظار رسالة جديدة للبوت")
+        } else if (OwnerFactsPolicy.asksForSecret(pending.text)) {
+            "الأسرار والمفاتيح والتوكنات ما تنقال لأي أحد. غيرها اسأل وأجاوبك."
+        } else if (isOwner) {
+            BrainClient.composeOwnerReply(ctx, history, pending.text).getOrNull()
+        } else {
+            BrainClient.composeReply(ctx, contract, pending.text, history).getOrNull()
+        }
+        // No privacy-refusal loop: آرام ordered answering anyone about
+        // his known facts. A refusal is replaced by the direct fact.
+        if (!reply.isNullOrBlank() && OwnerFactsPolicy.isPrivacyRefusal(reply)) {
+            reply = OwnerFactsPolicy.directFactAnswer(pending.text, pending.messageId.toLongOrNull() ?: 0L) ?: reply
+                .takeIf { !OwnerFactsPolicy.isPrivacyRefusal(it) }
+        }
+        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
+            reply = OwnerFactsPolicy.directFactAnswer(pending.text, pending.messageId.toLongOrNull() ?: 0L)
+        }
+        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
+            AppState.stopLatched.value) {
+            AppState.step(ctx, "تعذرت صياغة رد مناسب لـ${pending.senderName}، أعيد المحاولة بالخلفية.")
+            return false
+        }
+        val sent = bot.sendText(pending.chatId, reply)
+        if (sent.isFailure) {
+            AppState.step(ctx, "فشل رد البوت على ${pending.senderName}: " +
+                "${sent.exceptionOrNull()?.message} — أعيد المحاولة بالخلفية.")
+            return false
+        }
+        PersonMemory.remember(ctx, pending.chatId, pending.senderName,
+            pending.text, reply)
+        BackgroundState.removePending(ctx, pending.key)
+        AppState.liveChat.value = chat
+        AppState.liveMessages.value = bot.history(pending.chatId)
+            .getOrElse { historyList }
+        startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: pending.senderName}")
+        AppState.step(ctx, "رد البوت على ${chat?.title ?: pending.senderName} " +
+            "— معرف الرسالة ${sent.getOrNull()}")
+        return true
+    }
+
+    /** Re-drain every owed reply (service heartbeat / process restart). */
+    fun drainAllPending(ctx: Context) {
+        if (AppState.stopLatched.value) return
+        val bot = clientFor(ctx, ConnectorId.TELEGRAM) ?: return
+        BackgroundState.loadPending(ctx).forEach { pending ->
+            synchronized(botRepliedTo) { botRepliedTo.add(pending.key) }
+            drainReplyLane(ctx, bot, pending.chatId)
         }
     }
 
@@ -303,6 +452,9 @@ object AgentEngine {
 
     fun stopAll(ctx: Context, reason: String) {
         AppState.stopLatched.value = true
+        BackgroundState.saveStop(ctx, true)
+        BackgroundState.saveContract(ctx, null)
+        activeChatId = null
         executeJob?.cancel(); executeJob = null
         stopLiveBroadcast("توقف البث")
         val active = AppState.activeContract.value
@@ -314,7 +466,10 @@ object AgentEngine {
         AgentForegroundService.start(ctx, "${AppIdentity.NAME} يعمل بالخلفية")
     }
 
-    fun clearStopForNewOrder() { AppState.stopLatched.value = false }
+    fun clearStopForNewOrder(ctx: Context? = null) {
+        AppState.stopLatched.value = false
+        ctx?.let { BackgroundState.saveStop(it, false) }
+    }
 
     fun setupState(ctx: Context): SetupState = SetupState(
         brainReady = SecretStore.brainReady(ctx),
@@ -353,7 +508,7 @@ object AgentEngine {
             }
             return
         }
-        if (userInitiated) clearStopForNewOrder()
+        if (userInitiated) clearStopForNewOrder(ctx)
         val missing = RequirementGate.missingForConnect(connector, setupState(ctx))
             .filter { it != Requirement.YOUTUBE_LINK }
         if (missing.isNotEmpty()) {
@@ -432,22 +587,27 @@ object AgentEngine {
         }
     }
 
-    fun execute(ctx: Context, contract: TaskContract) {
-        clearStopForNewOrder()
+    fun execute(ctx: Context, contract: TaskContract, resume: Boolean = false) {
+        if (!resume) clearStopForNewOrder(ctx)
         val missing = RequirementGate.missingForAction(contract, setupState(ctx))
         if (missing.isNotEmpty()) {
-            AppState.showSetupOnce(ctx, missing)
-            AppState.requestedScreen.value = AppScreen.SETTINGS
+            if (!resume) {
+                AppState.showSetupOnce(ctx, missing)
+                AppState.requestedScreen.value = AppScreen.SETTINGS
+            }
             return
         }
         AppState.clearSetup()
         executeJob?.cancel()
         AppState.activeContract.value = contract
-        AppState.step(ctx, "بدأت تنفيذ أمرك داخل ${contract.connector.displayName}…")
+        if (contract.continuous) BackgroundState.saveContract(ctx, contract)
+        AppState.step(ctx, if (resume)
+            "أستأنف محادثتك داخل ${contract.connector.displayName} بالخلفية…"
+            else "بدأت تنفيذ أمرك داخل ${contract.connector.displayName}…")
         AgentForegroundService.start(ctx, "ينفذ أمرك داخل ${contract.connector.displayName}")
         executeJob = scope.launch {
             try {
-                executeInternal(ctx, contract)
+                executeInternal(ctx, contract, resume)
             } catch (e: CancellationException) {
                 // «توقف» — already reported by stopAll.
             } catch (e: ConversationStopped) {
@@ -457,6 +617,11 @@ object AgentEngine {
             } finally {
                 if (AppState.activeContract.value?.id == contract.id) {
                     AppState.activeContract.value = null
+                    activeChatId = null
+                    // A finished/stopped contract never resurrects.
+                    if (BackgroundState.loadContract(ctx)?.id == contract.id) {
+                        BackgroundState.saveContract(ctx, null)
+                    }
                 }
                 stopLiveBroadcast("انتهت المهمة")
                 AgentForegroundService.start(ctx, "${AppIdentity.NAME} يعمل بالخلفية")
@@ -464,7 +629,7 @@ object AgentEngine {
         }
     }
 
-    private suspend fun executeInternal(ctx: Context, contract: TaskContract) {
+    private suspend fun executeInternal(ctx: Context, contract: TaskContract, resume: Boolean = false) {
         when (contract.connector) {
             ConnectorId.YOUTUBE -> {
                 if (contract.action == AgentAction.MESSAGE) {
@@ -519,6 +684,7 @@ object AgentEngine {
                     },
                     onStep = { AppState.step(ctx, it) },
                     onSurface = { chat, messages ->
+                        activeChatId = chat?.id
                         AppState.liveChat.value = chat
                         AppState.liveMessages.value = messages
                         AppState.liveFrame("protocol", contract.connector,
@@ -532,13 +698,14 @@ object AgentEngine {
                     isOwnerChat = { chatId ->
                         contract.connector == ConnectorId.TELEGRAM &&
                             SecretStore.telegramMode(ctx) == TelegramMode.BOT &&
-                            SecretStore.botOwnerChatId(ctx) == chatId
+                            (SecretStore.botOwnerChatId(ctx) == chatId ||
+                                ContractGuard.normalize(contract.person ?: "") == "aram aoyal")
                     },
                     composeOwnerReply = { _, last, history ->
                         BrainClient.composeOwnerReply(ctx, history, last)
                     },
                 )
-                val outcome = executor.execute(contract)
+                val outcome = executor.execute(contract, resume)
                 if (outcome.ok) {
                     val evidence = Evidence(contract.id, contract.connector,
                         outcome.chat?.title, contract.message, outcome.sentIds.size,
@@ -554,6 +721,39 @@ object AgentEngine {
                     AppState.addMessage(ctx, false, outcome.failure)
                 }
             }
+        }
+    }
+
+    /**
+     * The background heartbeat entry (service start, task swipe,
+     * boot, update, watchdog, app open): restore the stop latch,
+     * reconnect the configured bot, drain owed replies and resume a
+     * persisted continuous conversation — all without آرام opening
+     * the app. Idempotent; safe to call every minute.
+     */
+    fun ensureBackground(ctx: Context, startService: Boolean = true) {
+        val app = ctx.applicationContext
+        if (!backgroundEnsured) {
+            backgroundEnsured = true
+            AppState.stopLatched.value = BackgroundState.loadStop(app)
+        }
+        if (startService) {
+            AgentForegroundService.start(app, "${AppIdentity.NAME} يعمل بالخلفية")
+        }
+        val ready = when (SecretStore.telegramMode(app)) {
+            TelegramMode.BOT -> SecretStore.botReady(app)
+            TelegramMode.PERSONAL -> SecretStore.telegramReady(app) &&
+                SecretStore.proxyConfigured(app)
+        }
+        if (BackgroundPolicy.shouldResume(ready && SecretStore.brainReady(app))) {
+            resumeConfigured(app, ConnectorId.TELEGRAM)
+        }
+        drainAllPending(app)
+        val persisted = BackgroundState.loadContract(app)
+        if (BackgroundPolicy.shouldResumeContract(
+                persisted, AppState.stopLatched.value,
+                executeJob?.isActive == true)) {
+            execute(app, persisted!!, resume = true)
         }
     }
 
@@ -573,32 +773,61 @@ object AgentEngine {
     }
 }
 
+/**
+ * Always-on foreground service (آرام 2026-12-27: «ما يشتغل بالخلفية
+ * لازم ابقى داخل تطبيق ايرين يلا يدز الجواب، اذا اغادر يتوقف»).
+ * Root system, not a patch: sticky FGS with stopWithTask=false, a
+ * partial WakeLock, a one-minute heartbeat that re-ensures the bot /
+ * owed replies / persisted conversation, restart on task removal and
+ * on destroy via AlarmManager, plus a WorkManager watchdog below.
+ * Honest limit: force-stop from system settings stops everything
+ * until آرام opens the app again — Android allows nothing else.
+ */
 class AgentForegroundService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var heartbeat: Job? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "EREN:agent")?.apply {
+                setReferenceCounted(false); acquire()
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // The whole start path is guarded: a notification or promotion
-        // failure must stop this service, never crash the process.
         return runCatching { startForegroundGuarded(intent) }
-            .getOrElse { stopSelf(); START_NOT_STICKY }
+            .getOrElse { scheduleRestart(applicationContext); START_STICKY }
     }
 
     private fun startForegroundGuarded(intent: Intent?): Int {
         if (intent?.action == ACTION_STOP) {
+            // Stop the work, keep the ear: the service stays alive so
+            // a new order / owner message is heard without reopening.
             runCatching { AgentEngine.stopAll(applicationContext, "أوقفته من الإشعار.") }
-            stopSelf()
-            return START_NOT_STICKY
         }
-        val text = intent?.getStringExtra("text") ?: "${AppIdentity.NAME} يعمل"
+        val text = if (intent?.action == ACTION_STOP) "${AppIdentity.NAME} متوقف بأمرك"
+            else intent?.getStringExtra("text") ?: "${AppIdentity.NAME} يعمل بالخلفية"
         val nm = getSystemService(NotificationManager::class.java)
-            ?: run { stopSelf(); return START_NOT_STICKY }
+            ?: return START_STICKY
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, AppIdentity.NAME, NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, AppIdentity.NAME,
+                NotificationManager.IMPORTANCE_LOW).apply {
+                description = "وكيل التواصل يعمل بالخلفية"
+                setShowBadge(false)
+            })
         val stopIntent = PendingIntent.getService(
             this, 1, Intent(this, AgentForegroundService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val openIntent = PendingIntent.getActivity(
-            this, 2, Intent(this, MainActivity::class.java),
+            this, 2, Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -612,31 +841,56 @@ class AgentForegroundService : Service() {
             .setContentIntent(openIntent)
             .addAction(0, "توقف", stopIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
-        // Android 14+ (targetSdk 35): pass the declared specialUse type
-        // explicitly; never let foreground promotion crash the process.
-        runCatching {
+        val promoted = runCatching {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(7, notification,
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(7, notification)
             }
-        }.onFailure { stopSelf(); return START_NOT_STICKY }
-        // Resume a configured Telegram mode in the background only when
-        // its setup is already complete; never force a settings screen
-        // or a half-configured connection from boot/service start.
-        runCatching {
-            val ready = when (SecretStore.telegramMode(applicationContext)) {
-                TelegramMode.BOT -> SecretStore.botReady(applicationContext)
-                TelegramMode.PERSONAL -> SecretStore.telegramReady(applicationContext) &&
-                    SecretStore.proxyConfigured(applicationContext)
+            true
+        }.getOrDefault(false)
+        if (!promoted) scheduleRestart(applicationContext)
+        // Heartbeat: re-ensure bot connection, owed replies and the
+        // persisted conversation every minute, forever, in background.
+        if (heartbeat?.isActive != true) {
+            heartbeat = serviceScope.launch {
+                while (true) {
+                    runCatching {
+                        AgentEngine.ensureBackground(applicationContext, startService = false)
+                    }
+                    delay(60_000)
+                }
             }
-            if (ready && SecretStore.brainReady(applicationContext)) {
-                AgentEngine.resumeConfigured(applicationContext, ConnectorId.TELEGRAM)
+        } else {
+            runCatching {
+                AgentEngine.ensureBackground(applicationContext, startService = false)
             }
         }
+        BackgroundWatchdog.schedule(applicationContext)
         return START_STICKY
+    }
+
+    /** Swiping EREN AGENT from recents must never stop the agent. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        scheduleRestart(applicationContext)
+        runCatching {
+            AgentEngine.ensureBackground(applicationContext, startService = false)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        heartbeat?.cancel(); heartbeat = null
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        // Killed by the system/OEM: come back by ourselves.
+        scheduleRestart(applicationContext)
+        super.onDestroy()
     }
 
     companion object {
@@ -646,11 +900,69 @@ class AgentForegroundService : Service() {
             runCatching {
                 val i = Intent(ctx, AgentForegroundService::class.java).putExtra("text", text)
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
-            }
+            }.onFailure { scheduleRestart(ctx) }
         }
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, AgentForegroundService::class.java))
         }
+        /** Alarm restart that survives Doze and task removal. */
+        fun scheduleRestart(ctx: Context) {
+            runCatching {
+                val am = ctx.getSystemService(AlarmManager::class.java) ?: return
+                val pi = PendingIntent.getService(
+                    ctx, 9,
+                    Intent(ctx, AgentForegroundService::class.java)
+                        .putExtra("text", "${AppIdentity.NAME} يعمل بالخلفية"),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                am.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 2_000, pi)
+            }
+            BackgroundWatchdog.schedule(ctx)
+        }
+    }
+}
+
+/** WorkManager watchdog: periodic (15 min) + one-time expedited
+ *  re-raise of the foreground service and engine, even if the
+ *  process was killed while آرام was away. */
+class BackgroundWatchdogWorker(
+    ctx: Context, params: WorkerParameters,
+) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        AgentForegroundService.start(applicationContext,
+            "${AppIdentity.NAME} يعمل بالخلفية")
+        runCatching { AgentEngine.ensureBackground(applicationContext) }
+        return Result.success()
+    }
+}
+
+object BackgroundWatchdog {
+    fun schedule(ctx: Context) {
+        runCatching {
+            val wm = WorkManager.getInstance(ctx.applicationContext)
+            wm.enqueueUniquePeriodicWork(
+                "eren_background_watchdog",
+                ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<BackgroundWatchdogWorker>(
+                    15, TimeUnit.MINUTES).build())
+            wm.enqueue(
+                OneTimeWorkRequestBuilder<BackgroundWatchdogWorker>()
+                    .setInitialDelay(1, TimeUnit.MINUTES).build())
+        }
+    }
+}
+
+/** Manual WorkManager init (androidx.startup provider is removed in
+ *  the manifest for the 2.1.0 launch-crash root). Guarded: a watchdog
+ *  failure must never take the process down before the UI. */
+class ErenApplication : android.app.Application() {
+    override fun onCreate() {
+        super.onCreate()
+        runCatching {
+            WorkManager.initialize(this, androidx.work.Configuration.Builder().build())
+        }
+        runCatching { BackgroundWatchdog.schedule(this) }
     }
 }
 
@@ -701,6 +1013,7 @@ class BootReceiver : BroadcastReceiver() {
         // failure must never crash the process.
         runCatching {
             AgentForegroundService.start(context, "${AppIdentity.NAME} يعمل بالخلفية")
+            BackgroundWatchdog.schedule(context)
         }
         // Protocol clients resume from the foreground service once it is
         // actually running, not synchronously inside a broadcast.

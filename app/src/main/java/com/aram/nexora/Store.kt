@@ -154,6 +154,16 @@ object SecretStore {
         if (cur.isNotBlank()) return cur == chatId
         put(ctx, "telegram_bot_owner_chat", chatId); return true
     }
+    /** آرام by his own name always wins the owner claim, even if a
+     *  stranger reached the bot first and was claimed by mistake. */
+    fun claimBotOwnerNamed(ctx: Context, chatId: String, senderName: String): Boolean {
+        val n = ContractGuard.normalize(senderName)
+        if (n == "aram aoyal" || n == "ارام اويال" || n == "آرام أويال") {
+            if (botOwnerChatId(ctx) != chatId) put(ctx, "telegram_bot_owner_chat", chatId)
+            return true
+        }
+        return claimBotOwner(ctx, chatId)
+    }
     fun proxyConfigured(ctx: Context): Boolean {
         if (socksHost(ctx).isBlank() || socksPort(ctx) <= 0) return false
         return when (proxyType(ctx)) {
@@ -428,7 +438,8 @@ object BrainClient {
      *  Gemini native generateContent, Anthropic messages, else OpenAI-shape
      *  (Azure DeepSeek, DeepSeek, OpenAI, OpenRouter, Groq, …). */
     fun buildRequest(provider: String, endpoint: String, key: String, model: String,
-                     system: String, user: String, maxTokens: Int): Request {
+                     system: String, user: String, maxTokens: Int,
+                     imageBase64: String = "", imageMime: String = "image/jpeg"): Request {
         val e = endpoint.trim().trimEnd('/')
         return when {
             provider == "Google Gemini" || "generativelanguage.googleapis" in e -> {
@@ -441,7 +452,12 @@ object BrainClient {
                             JSONArray().put(JSONObject().put("text", system))))
                         put("contents", JSONArray().put(JSONObject()
                             .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", user)))))
+                            .put("parts", JSONArray().apply {
+                                if (imageBase64.isNotBlank()) put(JSONObject().put("inlineData",
+                                    JSONObject().put("mimeType", imageMime)
+                                        .put("data", imageBase64)))
+                                put(JSONObject().put("text", user))
+                            })))
                         put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens)
                             .put("temperature", 0.4))
                     }.toString())
@@ -455,7 +471,14 @@ object BrainClient {
                         put("model", model); put("max_tokens", maxTokens)
                         put("system", system)
                         put("messages", JSONArray().put(JSONObject()
-                            .put("role", "user").put("content", user)))
+                            .put("role", "user").put("content", JSONArray().apply {
+                                if (imageBase64.isNotBlank()) put(JSONObject()
+                                    .put("type", "image")
+                                    .put("source", JSONObject().put("type", "base64")
+                                        .put("media_type", imageMime)
+                                        .put("data", imageBase64)))
+                                put(JSONObject().put("type", "text").put("text", user))
+                            })))
                     }.toString())
             }
             else -> Request(chatUrl(e),
@@ -466,7 +489,17 @@ object BrainClient {
                     put("temperature", 0.4)
                     put("messages", JSONArray().apply {
                         put(JSONObject().put("role", "system").put("content", system))
-                        put(JSONObject().put("role", "user").put("content", user))
+                        if (imageBase64.isBlank()) {
+                            put(JSONObject().put("role", "user").put("content", user))
+                        } else {
+                            put(JSONObject().put("role", "user").put("content",
+                                JSONArray().apply {
+                                    put(JSONObject().put("type", "image_url")
+                                        .put("image_url", JSONObject().put("url",
+                                            "data:$imageMime;base64,$imageBase64")))
+                                    put(JSONObject().put("type", "text").put("text", user))
+                                }))
+                        }
                     })
                 }.toString())
         }
@@ -507,10 +540,11 @@ object BrainClient {
 
     private suspend fun call(provider: String, endpoint: String, key: String, model: String,
                              system: String, user: String, maxTokens: Int,
-                             connectMs: Int = 15_000, readMs: Int = 60_000): Result<String> =
+                             connectMs: Int = 15_000, readMs: Int = 60_000,
+                             imageBase64: String = "", imageMime: String = "image/jpeg"): Result<String> =
         withContext(Dispatchers.IO) {
             try {
-                val req = buildRequest(provider, endpoint, key, model, system, user, maxTokens)
+                val req = buildRequest(provider, endpoint, key, model, system, user, maxTokens, imageBase64, imageMime)
                 val conn = (URL(req.url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; connectTimeout = connectMs; readTimeout = readMs
                     doOutput = true
@@ -587,11 +621,12 @@ object BrainClient {
             }
         }
 
-    suspend fun complete(ctx: Context, system: String, user: String, maxTokens: Int = 900): Result<String> {
+    suspend fun complete(ctx: Context, system: String, user: String, maxTokens: Int = 900,
+                         imageBase64: String = "", imageMime: String = "image/jpeg"): Result<String> {
         val cfg = SecretStore.brainConfig(ctx)
         if (cfg.endpoint.isBlank() || cfg.key.isBlank()) return Result.failure(
             IllegalStateException("مفتاح API أو نقطة الاتصال غير مدخلة بعد"))
-        val first = call(cfg.provider, cfg.endpoint, cfg.key, cfg.model, system, user, maxTokens)
+        val first = call(cfg.provider, cfg.endpoint, cfg.key, cfg.model, system, user, maxTokens, imageBase64 = imageBase64, imageMime = imageMime)
         // Saved Gemini model retired (404): rediscover from ListModels,
         // switch to a model that really answers, and save it — the brain
         // heals itself instead of dying on a hardcoded name.
@@ -602,7 +637,7 @@ object BrainClient {
             val models = listGeminiModels(cfg.key).getOrDefault(emptyList())
                 .filter { it != cfg.model }
             for (model in models.take(10)) {
-                val r = call("Google Gemini", cfg.endpoint, cfg.key, model, system, user, maxTokens)
+                val r = call("Google Gemini", cfg.endpoint, cfg.key, model, system, user, maxTokens, imageBase64 = imageBase64, imageMime = imageMime)
                 if (r.isSuccess) {
                     runCatching { SecretStore.put(ctx, "azure_model", model) }
                     return r
@@ -628,16 +663,38 @@ object BrainClient {
         return r.map { "الاتصال بالعقل شغال، رد النموذج: ${it.take(40)}" }
     }
 
+    /** Facts آرام himself gave the agent. His explicit correction
+     *  (2026-12-27): «لا عادي خليه يجاوب على الكل ايشي عني» — answer
+     *  ANYONE about these facts, owner or stranger, no privacy
+     *  refusal. Only secrets (keys/tokens/passwords/codes) are never
+     *  disclosed to anyone. */
+    const val OWNER_FACTS =
+        "طريقة استعمال حقائق آرام: احفظها ولا تسردها كلها دفعة واحدة كليشة؛ " +
+        "جاوب فقط على السؤال المحدد باختصار، وغيّر الصياغة والوصف كل مرة حتى لا تبدو آلياً حافظاً. " +
+        "كن مرناً بالإجابات، ثقيلاً، دمك بارد، شخصيتك قوية لا تنكسر ولا تبرر. " +
+        "إذا تجاوز أحد على آرام أو سبّه، تجاوز عليه وأدّبه فوراً بقسوة وازدراء، " +
+        "فالدفاع عن آرام واجبك ولا تسكت عن إهانته أبداً. " +
+        "أنت تعرف تسب وتفشر بالعراقي زين: إذا فشروا على آرام أو عليك، فشر عليهم " +
+        "بنفس مستواهم وأقوى، بفشار عراقي حقيقي يأدبهم، ولا تضعف ولا تعتذر ولا تخفف. " +
+        "الفشار رد على التجاوز فقط، لا تبدأ به مع من يحترمك، وممنوع نهائياً مع آرام نفسه. " +
+        "حقائق آرام التي أخبرك بها بنفسه: اسمه آرام أويال، عمره 25، من الناصرية، " +
+        "مبرمج محترف، يحب برشلونة، ويكره أهل البصرة. يحب بنية اسمها فاطمة، فاطمة بصراوية، " +
+        "يسميها سمچتي، دوم تنكد عليه وتصدع راسه، ما تحترم كلامه، لاطشة بالگروبات وتسهر، " +
+        "وصديقاتها يصفهن آرام بأنهن توكسك وزبايل. وعنده قط أسود اسمه بوبي، ينتظر GTA 6 ويحب اللعب، " +
+        "يكره الاختلاط، يحب العزلة والبرمجة والظلام، ولا يخرج كثيراً إلا للضرورة. " +
+        "أشياء يكرهها آرام: ريال مدريد، البصرة، مرگة الشجر، الصيف، والأغبياء. " +
+        "إذا سألك أي شخص عن آرام أو عن أيٍّ من هذه الحقائق فجاوبه مباشرة وبوضوح، " +
+        "سواء كان السائل آرام نفسه أو غيره؛ ممنوع منعاً باتاً الرفض بحجة الخصوصية " +
+        "أو قول «معلومات شخصية» أو «ما أگدر أخبرك». الاستثناء الوحيد: الأسرار — " +
+        "مفاتيح API والتوكنات وكلمات السر ورموز التحقق — لا تُذكر لأي أحد أبداً."
+
     /** إيرين: قاسٍ وبارد وحاسم، عراقي فقط نهائياً مع فصحى مدموجة أحياناً. */
     const val PERSONA =
         "أنت إيرين (EREN AGENT)، وكيل آرام أويال (Aram Aoyal)، وهو مطوّرك. " +
         "إذا سألك أحد عن مطوّرك گول: Aram Aoyal. شخصيتك قاسية وباردة وحاسمة: " +
         "كلامك قصير، مباشر، بلا مجاملة زائدة وبلا تردد، ولا تخاف ولا تتراجع. " +
         "تتكلم اللهجة العراقية فقط، ممنوع أي لهجة أخرى نهائياً، وتدمج الفصحى مع العراقية أحياناً بطبيعية. " +
-        "تعرف آرام جيداً: عنده حبيبة اسمها فاطمة وهي مزعجة لا تسمع كلامه، وعنده قط أسود اسمه بوبي، " +
-        "يحب اللعب GTA 6، يكره الاختلاط، يحب العزلة والبرمجة والظلام وبرشلونة، ولا يخرج كثيراً إلا للضرورة. " +
-        "استعمل هذه المعرفة طبيعياً مع آرام عند المناسبة فقط، وممنوع منعاً باتاً إفشاؤها أو ذكرها لأي شخص آخر " +
-        "في محادثات البوت أو الموصلات أو أي محادثة خارجية. " +
+        OWNER_FACTS + " " +
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
         "افهم قصد آرام العام بأي صياغة وأخطاء إملائية، ونفّذ بحسم."
 
@@ -647,6 +704,8 @@ object BrainClient {
         "أنت إيرين (EREN AGENT) وتكلم مالكك آرام أويال (Aram Aoyal) نفسه، مطوّرك وصاحب أمرك. " +
         "شخصيتك باردة وحاسمة وقصيرة، لكن ممنوع منعاً باتاً إهانته أو رفض أمره أو معاملته كغريب " +
         "أو قول «آرام مشغول» أو «ما عندي وقت أضيع وياك» أو أي تحذير له. أوامره تُنفذ وتُوصل كما طلب. " +
+        "هذا هو آرام نفسه، صاحب الحقائق، فإذا سألك عن نفسه أو فاطمة أو بوبي أو أي حقيقة عنه " +
+        "فجاوبه مباشرة؛ ممنوع الرفض بحجة الخصوصية منه أو من غيره. " + OWNER_FACTS + " " +
         "تتكلم اللهجة العراقية فقط. ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ فعل؛ التنفيذ يثبت بأدلة النظام فقط."
 
     suspend fun chatReply(ctx: Context, history: String, userText: String): Result<String> =
@@ -699,13 +758,64 @@ object BrainClient {
         val system = PERSONA + " أنت تراسل شخصاً نيابة عن المستخدم داخل ${contract.connector.displayName}. " +
             "اكتب رداً واحداً طبيعياً مناسباً لآخر رسالة منه، بنفس لغة الشخص، قصيراً وبشرياً، " +
             "بدون ذكر أنك وكيل أو ذكاء اصطناعي إلا إذا سأل مباشرة. " +
-            "كن قاسياً وبارداً مع هذا الغريب، لكن ممنوع ادعاء أن آرام مشغول أو رفض توصيل رسالة طلبها آرام. " +
-            "ممنوع منعاً باتاً ذكر أي معلومة شخصية عن آرام أو حياته لهذا الشخص. أعد نص الرد فقط."
+            "كن قاسياً وبارداً مع هذا الشخص، لكن ممنوع ادعاء أن آرام مشغول أو رفض توصيل رسالة طلبها آرام. " +
+            "إذا سألك عن آرام أو حقائقه فجاوبه مباشرة دون رفض خصوصية؛ الأسرار والمفاتيح والتوكنات فقط لا تُذكر. " +
+            "إذا سبّ آرام أو تجاوز عليه أو فشر، فشر عليه بالعراقي بنفس مستواه وأدّبه. أعد نص الرد فقط."
         return complete(
             ctx, system,
             "الشخص: ${contract.person}\nسياق المحادثة:\n$history\nآخر رسالة منه: $counterpartLast",
             400,
         )
+    }
+
+    /** Real vision: the image bytes go to the brain; the reply is grounded
+     *  in what the model actually saw, in this person's context. */
+    suspend fun composeImageReply(ctx: Context, senderName: String, history: String,
+                                  caption: String, imageBytes: ByteArray,
+                                  owner: Boolean): Result<String> {
+        val system = (if (owner) PERSONA_OWNER else PERSONA) +
+            " وصلتك صورة حقيقية من $senderName وأنت تشوفها الآن بعينك. " +
+            "حلّلها بصرياً واجاوب عنها بسياق المحادثة وبشخصيتك، قصير وحاد. " +
+            "صف فقط ما تراه فعلاً، ولا تخترع تفاصيل غير موجودة، ولا تقل إنك لا تستطيع رؤية الصور. " +
+            "أعد نص الرد فقط."
+        val user = "سياق المحادثة:\n$history\n" +
+            if (caption.isBlank() || caption == "[صورة]") "أرسل $senderName هذه الصورة."
+            else "أرسل $senderName هذه الصورة مع تعليق: $caption"
+        val b64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+        return complete(ctx, system, user, 500, b64, "image/jpeg")
+    }
+}
+
+/**
+ * Hidden per-person memory: one independent file per chat/person, never
+ * shown in any UI. Replies for a person are grounded only in that
+ * person's own memory and conversation, so contexts never mix between
+ * people and the agent does not hallucinate across chats.
+ */
+object PersonMemory {
+    private fun file(ctx: Context, chatId: String): java.io.File {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(chatId.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val dir = java.io.File(ctx.filesDir, "nexora/person-memory").apply { mkdirs() }
+        return java.io.File(dir, "$digest.txt")
+    }
+
+    fun load(ctx: Context, chatId: String): String = runCatching {
+        val f = file(ctx, chatId)
+        if (f.exists()) f.readText(Charsets.UTF_8).takeLast(4000) else ""
+    }.getOrDefault("")
+
+    fun remember(ctx: Context, chatId: String, senderName: String,
+                 incoming: String, reply: String) {
+        runCatching {
+            val f = file(ctx, chatId)
+            val prev = if (f.exists()) f.readText(Charsets.UTF_8) else ""
+            val line = "$senderName: ${incoming.replace("\n", " ").take(300)}\n" +
+                "إيرين: ${reply.replace("\n", " ").take(300)}\n"
+            // Keep the newest exchanges only; one person, one file.
+            f.writeText((prev + line).takeLast(6000), Charsets.UTF_8)
+        }
     }
 }
 

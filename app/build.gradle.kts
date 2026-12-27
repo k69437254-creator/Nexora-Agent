@@ -10,8 +10,8 @@ android {
         applicationId = "com.aram.nexora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "2.4.2"
+        versionCode = 24
+        versionName = "2.4.3"
     }
     // Release signing credentials come only from environment variables
     // (GitHub Actions secrets), never from the repository.
@@ -61,6 +61,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Background watchdog: re-raises the agent if the process is
+    // killed while آرام is away from the app.
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
     // Official TDLib (Telegram MTProto) with prebuilt Android binaries.
     implementation("dev.g000sha256:tdl-coroutines:5.0.0")
     // Embedded Tor client (Guardian Project, BSD-3): ships libtor.so,

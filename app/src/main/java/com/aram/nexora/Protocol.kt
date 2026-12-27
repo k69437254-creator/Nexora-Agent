@@ -46,6 +46,8 @@ data class ProtoMessage(
     val text: String,
     val atMs: Long,
     val senderName: String = "",
+    /** Telegram photo file_id when the message carries an image. */
+    val photoFileId: String = "",
 )
 
 sealed interface ProtoEvent {
@@ -136,7 +138,7 @@ class ConversationExecutor(
      * not-yet-registered collector. That lost-event race stalled the
      * conversation forever (and hung CI); it is fixed at the root.
      */
-    suspend fun execute(contract: TaskContract): Outcome = coroutineScope {
+    suspend fun execute(contract: TaskContract, resume: Boolean = false): Outcome = coroutineScope {
         val incoming = Channel<Any>(64)
         val collectors = if (contract.continuous) {
             val eventsReady = CompletableDeferred<Unit>()
@@ -155,7 +157,7 @@ class ConversationExecutor(
             jobs
         } else emptyList()
         try {
-            executeInternal(contract, incoming)
+            executeInternal(contract, incoming, resume)
         } finally {
             collectors.forEach { it.cancel() }
         }
@@ -164,6 +166,7 @@ class ConversationExecutor(
     private suspend fun executeInternal(
         contract: TaskContract,
         incoming: Channel<Any>,
+        resume: Boolean = false,
     ): Outcome {
         val login = client.loginState()
         if (login.stage != LoginStage.READY) {
@@ -185,7 +188,21 @@ class ConversationExecutor(
         onSurface(chat, history)
         val sent = mutableListOf<String>()
 
-        val firstText = contract.message?.takeIf { it.isNotBlank() }
+        // Resume after process death: never re-send the opening. If
+        // the person's last message is still unanswered, answer it;
+        // otherwise go straight back to waiting for their reply.
+        val unanswered = if (resume) {
+            val lastIn = history.lastOrNull { !it.outgoing }
+            val lastOut = history.lastOrNull { it.outgoing }
+            if (lastIn != null && (lastOut == null || lastIn.atMs > lastOut.atMs))
+                lastIn else null
+        } else null
+        val firstText = if (resume) {
+            unanswered?.let {
+                composeFor(chat, contract, it.text, historyText(history)).getOrNull()
+                    ?: OwnerFactsPolicy.directFactAnswer(it.text)
+            }
+        } else contract.message?.takeIf { it.isNotBlank() }
             ?: if (contract.action == AgentAction.REPLY_PERSON) {
                 val last = history.lastOrNull { !it.outgoing }?.text.orEmpty()
                 if (last.isBlank()) return Outcome(false, chat, failure =
@@ -228,7 +245,7 @@ class ConversationExecutor(
             onSurface(chat, client.history(chat.id).getOrElse { history })
         }
 
-        contract.attachmentUri?.takeIf { it.isNotBlank() }?.let { uri ->
+        if (!resume) contract.attachmentUri?.takeIf { it.isNotBlank() }?.let { uri ->
             val pid = client.sendPhoto(chat.id, uri).getOrElse {
                 return Outcome(false, chat, sent, "فشل إرسال الصورة: ${it.message}")
             }

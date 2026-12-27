@@ -172,7 +172,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
             runCatching {
-                AgentForegroundService.start(this, "EREN AGENT يعمل بالخلفية")
+                AgentEngine.ensureBackground(this)
+            }
+            // Battery exemption, asked once only: without it some
+            // phones kill the agent minutes after آرام leaves the app.
+            runCatching {
+                val pm = getSystemService(android.os.PowerManager::class.java)
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName) &&
+                    !BackgroundState.batteryAsked(this)) {
+                    BackgroundState.markBatteryAsked(this)
+                    startActivity(Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.parse("package:$packageName")))
+                }
             }
         }, 900)
     }

@@ -45,6 +45,9 @@ interface BotTransport {
     suspend fun call(method: String, params: JSONObject): JSONObject
     suspend fun sendPhoto(chatId: String, bytes: ByteArray, caption: String): JSONObject =
         throw BotApiException(400, "إرسال الصور غير متاح بهذا الناقل.")
+    /** Downloads one received photo by file_id (real bytes, capped). */
+    suspend fun downloadFile(fileId: String): ByteArray =
+        throw BotApiException(400, "تنزيل الصور غير متاح بهذا الناقل.")
 }
 
 /** Legacy Bot API HTTPS transport, kept only for unit tests. Production
@@ -117,6 +120,34 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
             JSONObject().put("result", json.opt("result"))
         }
 
+    override suspend fun downloadFile(fileId: String): ByteArray {
+        val info = call("getFile", JSONObject().put("file_id", fileId))
+            .getJSONObject("result")
+        val path = info.optString("file_path")
+        if (path.isBlank()) throw BotApiException(404, "الصورة غير موجودة عند تيليغرام.")
+        return withContext(Dispatchers.IO) {
+            val token = SecretStore.botToken(ctx)
+            val url = URL("https://api.telegram.org/file/bot$token/$path")
+            val proxy = botProxy(ctx)
+            val conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection())
+                as HttpURLConnection
+            conn.connectTimeout = 15_000; conn.readTimeout = 60_000
+            if (conn.responseCode !in 200..299)
+                throw BotApiException(conn.responseCode, "فشل تنزيل الصورة.")
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf); if (n < 0) break
+                    out.write(buf, 0, n)
+                    if (out.size() > 4 * 1024 * 1024)
+                        throw BotApiException(413, "الصورة أكبر من حد التحليل.")
+                }
+                out.toByteArray()
+            }
+        }
+    }
+
     companion object {
         fun botProxy(ctx: Context): Proxy? {
             // Embedded Tor first (local SOCKS5, no external proxy to
@@ -177,6 +208,7 @@ class TelegramBotClient(
     }
 
     fun chatType(chatId: String): String = chatTypes[chatId] ?: "private"
+    suspend fun downloadPhoto(fileId: String): ByteArray = transport.downloadFile(fileId)
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
     fun currentOffset(): Long = offset
 
@@ -407,6 +439,9 @@ class TelegramBotClient(
             ?: return true
         val chat = msg.optJSONObject("chat") ?: return true
         val text = msg.optString("text").ifBlank { msg.optString("caption") }
+        val photoSizes = msg.optJSONArray("photo")
+        val photoFileId = if (photoSizes != null && photoSizes.length() > 0)
+            photoSizes.getJSONObject(photoSizes.length() - 1).optString("file_id") else ""
         val from = msg.optJSONObject("from")
         val sender = listOf(from?.optString("first_name").orEmpty(),
             from?.optString("last_name").orEmpty())
@@ -416,9 +451,10 @@ class TelegramBotClient(
             id = msg.optLong("message_id").toString(),
             chatId = chat.optLong("id").toString(),
             outgoing = false,
-            text = text.ifBlank { "[محتوى غير نصي]" },
+            text = text.ifBlank { if (photoFileId.isNotBlank()) "[صورة]" else "[محتوى غير نصي]" },
             atMs = msg.optLong("date") * 1000L,
             senderName = sender,
+            photoFileId = photoFileId,
         )
         rememberChat(chat, proto.text)
         storeMessage(proto)
