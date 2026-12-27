@@ -481,8 +481,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         if (searchHits.isEmpty()) 0 else searchPos.mod(searchHits.size))
     val atBottom by remember {
         derivedStateOf {
-            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            events.isEmpty() || last >= events.size - 2
+            events.isEmpty() || !listState.canScrollForward
         }
     }
 
@@ -506,7 +505,8 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     }
 
     LaunchedEffect(events.size) {
-        if (events.isNotEmpty() && !searchOpen) listState.animateScrollToItem(events.size - 1)
+        if (events.isNotEmpty() && !searchOpen)
+            listState.scrollToItem(LatestScroll.targetIndex(events.size), LatestScroll.TARGET_OFFSET)
     }
     // طلب استثناء البطارية مرة واحدة صامتاً (بلا عبارة بالواجهة).
     LaunchedEffect(Unit) {
@@ -700,14 +700,17 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     }
                     if (!atBottom) {
                         Box(
-                            Modifier.align(Alignment.BottomEnd)
-                                .padding(end = 16.dp, bottom = 14.dp)
+                            Modifier.align(Alignment.BottomCenter)
+                                .padding(bottom = 14.dp)
                                 .size(44.dp).clip(CircleShape)
                                 .background(Brush.verticalGradient(listOf(Crimson, Color(0xFF7A5A1E))))
                                 .border(1.dp, Gold, CircleShape)
                                 .clickable {
                                     scope.launch {
-                                        listState.animateScrollToItem(events.size - 1)
+                                        listState.scrollToItem(
+                                            LatestScroll.targetIndex(events.size),
+                                            LatestScroll.TARGET_OFFSET,
+                                        )
                                     }
                                 },
                             contentAlignment = Alignment.Center,
