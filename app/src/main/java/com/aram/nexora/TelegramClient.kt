@@ -29,7 +29,7 @@ class TelegramProtocolClient(
 ) : ChatProtocolClient {
     override val connector = ConnectorId.TELEGRAM
     private val bus = ProtoEventBus()
-    override val events = bus.events
+    override val events: kotlinx.coroutines.flow.SharedFlow<ProtoEvent> = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: TdlClient? = null
     private var updatesJob: Job? = null
@@ -49,7 +49,7 @@ class TelegramProtocolClient(
     }
 
     override suspend fun start(): LoginState = withContext(Dispatchers.IO) {
-        if (client != null) return@withContext state
+        if (client != null) { setState(state); return@withContext state }
         val apiId = SecretStore.telegramApiId(ctx)
         val apiHash = SecretStore.telegramApiHash(ctx)
         if (botMode && SecretStore.botToken(ctx).isBlank()) {

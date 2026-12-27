@@ -821,9 +821,11 @@ object AppState {
         }.toString())
     }
 
+    private val stepGate = StepGate()
     fun step(ctx: Context, text: String) {
-        // Never repeat the same live step (e.g. Connected YouTube) back to back.
-        if (messages.value.takeLast(6).any { it.isStep && it.text == text }) return
+        // Never flood the chat: the same live step (numbers normalised,
+        // so Tor 0%/10%/45% collapse into one) shows once per window.
+        if (!stepGate.shouldShow(text)) return
         addMessage(ctx, false, text, isStep = true)
     }
 

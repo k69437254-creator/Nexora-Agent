@@ -117,29 +117,29 @@ object Socks5Auto {
      */
     suspend fun ensure(ctx: Context, step: (String) -> Unit): Candidate? {
         saved(ctx)?.let { c ->
-            step("أفحص بروكسي SOCKS5 المحفوظ ${c.label}…")
+            step("أفحص طريق الاحتياط المحفوظ…")
             if (withContext(Dispatchers.IO) { probe(c) }) {
-                step("البروكسي المحفوظ شغال: ${c.label}")
+                step("طريق الاحتياط شغال.")
                 return c
             }
-            step("البروكسي المحفوظ مات، أبدّله تلقائياً…")
+            step("طريق الاحتياط مات، أبدّله تلقائياً…")
             invalidate(ctx)
         }
         return withTimeoutOrNull(90_000) { discover(ctx, step) }
     }
 
     private suspend fun discover(ctx: Context, step: (String) -> Unit): Candidate? {
-        step("أجلب قوائم SOCKS5 مجانية من ${SOURCES.size} مصادر…")
+        step("Tor ما وصل، أجرّب طريق احتياط أخيراً…")
         val all = coroutineScope {
             SOURCES.map { url -> async(Dispatchers.IO) { fetchList(url) } }
                 .awaitAll().flatten()
         }.distinct().shuffled().take(400)
         if (all.isEmpty()) {
-            step("تعذر جلب قوائم SOCKS5 الآن. أعيد المحاولة تلقائياً بالخلفية.")
+            step("تعذر طريق الاحتياط الآن. أعيد المحاولة تلقائياً بالخلفية.")
             scheduleRetry(ctx)
             return null
         }
-        step("وصلت ${all.size} مرشحاً، أفحصها فعلياً حتى ألقى شغالاً يوصل تيليغرام…")
+        
         val checked = AtomicInteger(0)
         // Parallel batches of 32, 4s probe each: first real winner wins.
         for (batch in all.chunked(32)) {
@@ -152,14 +152,13 @@ object Socks5Auto {
                     }
                 }.awaitAll().firstOrNull { it != null }
             }
-            step("فحصت ${checked.get()} من ${all.size}…")
             if (winner != null) {
                 save(ctx, winner)
-                step("لقيت SOCKS5 شغالاً وحفظته: ${winner.label}، أتحقق من البوت الآن…")
+                step("لقيت طريق احتياط شغالاً، أتحقق من البوت الآن…")
                 return winner
             }
         }
-        step("فحصت ${all.size} مرشحاً ولا واحد وصل تيليغرام الآن. أعيد المحاولة تلقائياً بالخلفية.")
+        step("طريق الاحتياط ما وصل الآن. أعيد المحاولة تلقائياً بالخلفية.")
         scheduleRetry(ctx)
         return null
     }
@@ -174,7 +173,7 @@ object Socks5Auto {
                 kotlinx.coroutines.delay(120_000)
                 if (SecretStore.botReady(app) &&
                     SecretStore.telegramMode(app) == TelegramMode.BOT) {
-                    AgentEngine.connect(app, ConnectorId.TELEGRAM)
+                    AgentEngine.resumeConfigured(app, ConnectorId.TELEGRAM)
                 }
             } finally {
                 ensuring = false

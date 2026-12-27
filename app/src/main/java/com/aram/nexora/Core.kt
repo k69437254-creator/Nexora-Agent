@@ -56,6 +56,56 @@ data class ConnectorState(
 }
 
 /**
+ * Single source of truth for connector phase (آرام live 2026-12-27:
+ * control said Connected while accounts stuck Connecting). Every
+ * screen reads the same ConnectorState, and that state is written
+ * only through this mapping from the client's real login stage.
+ * A stale CONNECTING event must never downgrade a client that is
+ * already READY, and re-connecting an already connected/connecting
+ * connector is a no-op, never a downgrade to Connecting.
+ */
+object ConnectorStateSync {
+    /** Phase to show for a login event, or null to keep current. */
+    fun phaseFor(stage: LoginStage, current: ConnectorPhase, clientStage: LoginStage): ConnectorPhase? {
+        // Stale event from an earlier attempt: the client itself is
+        // already READY, so nothing may pull the phase back down.
+        if (clientStage == LoginStage.READY && stage != LoginStage.READY &&
+            current == ConnectorPhase.CONNECTED) return null
+        return when (stage) {
+            LoginStage.READY -> ConnectorPhase.CONNECTED
+            LoginStage.CONNECTING, LoginStage.WAIT_PHONE, LoginStage.WAIT_CODE,
+            LoginStage.WAIT_PASSWORD, LoginStage.WAIT_PAIRING -> ConnectorPhase.CONNECTING
+            LoginStage.FAILED -> ConnectorPhase.FAILED
+            LoginStage.NEEDS_SETUP, LoginStage.DEFERRED,
+            LoginStage.NOT_STARTED -> ConnectorPhase.DISCONNECTED
+        }
+    }
+
+    /** Connect is idempotent: already connected or already connecting
+     *  means do nothing (and never cancel running work). */
+    fun shouldStartConnect(phase: ConnectorPhase, stage: LoginStage, inFlight: Boolean): Boolean =
+        !inFlight && phase != ConnectorPhase.CONNECTED && stage != LoginStage.READY &&
+            phase != ConnectorPhase.CONNECTING
+
+    /** Route recovery while READY keeps Connected; only detail moves. */
+    fun detailOnlyWhileConnected(stage: LoginStage, current: ConnectorPhase): Boolean =
+        stage == LoginStage.CONNECTING && current == ConnectorPhase.CONNECTED
+}
+
+/** Live-step de-duplication: the same step (numbers normalised, so
+ *  Tor 0% / 10% / 45% are one step) never floods the chat. */
+class StepGate(private val windowMs: Long = 90_000) {
+    private val lastShown = HashMap<String, Long>()
+    @Synchronized fun shouldShow(text: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val key = text.replace(Regex("\\d+"), "#").trim()
+        val last = lastShown[key]
+        if (last != null && nowMs - last < windowMs) return false
+        lastShown[key] = nowMs
+        return true
+    }
+}
+
+/**
  * A locked task contract. Once created it never changes target: the agent
  * may not switch person, connector or mission on its own. Only آرام's new
  * explicit order or «توقف» ends it.

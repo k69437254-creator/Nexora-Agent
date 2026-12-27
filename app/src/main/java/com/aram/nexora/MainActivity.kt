@@ -1077,9 +1077,22 @@ fun LiveBroadcastSurface(
     ) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (stream.streaming) StatusPill("● LIVE", Red)
-                else StatusPill("البث متوقف", Muted)
-                Spacer(Modifier.width(10.dp))
+                // Small LIVE badge tucked in the corner (آرام).
+                Row(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(Panel)
+                        .border(1.dp, (if (stream.streaming) Red else Muted).copy(alpha = 0.6f),
+                            RoundedCornerShape(50))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(5.dp).clip(CircleShape)
+                        .background(if (stream.streaming) Red else Muted))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (stream.streaming) "LIVE" else "متوقف", color = Ivory,
+                        fontSize = 9.sp, fontWeight = FontWeight.Black)
+                }
+                Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         chat?.title ?: stream.title.ifBlank { "EREN AGENT" },
@@ -1101,18 +1114,21 @@ fun LiveBroadcastSurface(
                 Spacer(Modifier.height(10.dp))
                 YouTubeEmbedPlayer(youtube.videoId)
             } else if (msgs.isEmpty()) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            if (stream.streaming) stream.title.ifBlank { "أعمل الآن…" }
-                            else "لا عمل فعلي الآن",
-                            color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black,
-                        )
-                        val detail = stream.lines.lastOrNull().orEmpty()
-                        if (detail.isNotBlank()) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(detail, color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
-                        }
+                // No conversation yet: show the real work state lines
+                // only (phase, detail, person, order, last step).
+                // The title is already in the header above — never
+                // duplicated in the middle, never a proxy address.
+                Column(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    if (!stream.streaming) {
+                        Text("لا عمل فعلي الآن", color = Ivory, fontSize = 16.sp,
+                            fontWeight = FontWeight.Black)
+                    }
+                    stream.lines.distinct().forEach { line ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(line, color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
                     }
                 }
             } else {
@@ -1175,8 +1191,35 @@ fun LiveScreen() {
     val scope = rememberCoroutineScope()
 
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
-        // Broadcast only, full available screen. The two mode buttons
-        // sit at the top, over the broadcast, exactly where آرام pointed.
+        // Mode buttons above the broadcast frame, under the
+        // «غرفة المراقبة» header where آرام pointed — small and tidy.
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(if (!directReply) Panel2 else Panel)
+                    .border(1.dp, if (!directReply) Gold else Line, RoundedCornerShape(50))
+                    .clickable { directReply = false }
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text("أوامر للوكيل", color = if (!directReply) GoldBright else Ivory,
+                    fontSize = 12.sp, fontWeight = FontWeight.Black)
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(if (directReply) Panel2 else Panel)
+                    .border(1.dp, if (directReply) Green else Line, RoundedCornerShape(50))
+                    .clickable { directReply = true }
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text("بدّل لرد مباشر", color = if (directReply) Green else Ivory,
+                    fontSize = 12.sp, fontWeight = FontWeight.Black)
+            }
+        }
+        // Broadcast only, full available screen, fixed frame.
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LiveBroadcastSurface(
                 stream = stream,
@@ -1185,31 +1228,6 @@ fun LiveScreen() {
                 youtube = result,
                 modifier = Modifier.fillMaxSize(),
             )
-            Row(
-                Modifier.align(Alignment.TopCenter).padding(top = 52.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    Modifier.clip(RoundedCornerShape(50))
-                        .background(if (!directReply) Panel2 else Panel)
-                        .border(1.dp, if (!directReply) Gold else Line, RoundedCornerShape(50))
-                        .clickable { directReply = false }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                ) {
-                    Text("أوامر للوكيل", color = if (!directReply) GoldBright else Ivory,
-                        fontSize = 13.sp, fontWeight = FontWeight.Black)
-                }
-                Box(
-                    Modifier.clip(RoundedCornerShape(50))
-                        .background(if (directReply) Panel2 else Panel)
-                        .border(1.dp, if (directReply) Green else Line, RoundedCornerShape(50))
-                        .clickable { directReply = true }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                ) {
-                    Text("بدّل لرد مباشر", color = if (directReply) Green else Ivory,
-                        fontSize = 13.sp, fontWeight = FontWeight.Black)
-                }
-            }
         }
         Composer(
             value = command,

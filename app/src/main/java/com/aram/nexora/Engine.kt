@@ -29,7 +29,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 object AgentEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var job: Job? = null
+    // Connect and execute NEVER share a job (live failure 2026-12-27:
+    // the foreground service re-connecting cancelled the running
+    // order, and an order cancelled the connect; accounts stuck on
+    // Connecting while control said Connected).
+    private var executeJob: Job? = null
+    private val connectJobs = HashMap<ConnectorId, Job>()
     private var liveJob: Job? = null
     private var telegram: TelegramProtocolClient? = null
     private var telegramBot: TelegramProtocolClient? = null
@@ -63,52 +68,72 @@ object AgentEngine {
         else -> null
     }
 
+    /**
+     * The ONLY writer of connector phase/statusLine. Every screen
+     * (accounts, control, broadcast, settings) reads the same
+     * ConnectorState, so Connected in one place is Connected in all.
+     */
+    private fun applyLoginState(ctx: Context, client: ChatProtocolClient, state: LoginState) {
+        AppState.loginStates.value =
+            AppState.loginStates.value + (client.connector to state)
+        val current = AppState.connectors.value[client.connector]?.phase
+            ?: ConnectorPhase.DISCONNECTED
+        // Route recovery while Connected: detail moves, phase stays.
+        if (ConnectorStateSync.detailOnlyWhileConnected(state.stage, current)) {
+            val prev = AppState.connectors.value[client.connector]
+            AppState.setConnector(ConnectorState(client.connector,
+                ConnectorPhase.CONNECTED, state.detail, prev?.verifiedAtMs ?: 0L))
+            return
+        }
+        val phase = ConnectorStateSync.phaseFor(state.stage, current, client.loginState().stage)
+            ?: return
+        when (phase) {
+            ConnectorPhase.CONNECTED -> {
+                val already = current == ConnectorPhase.CONNECTED
+                AppState.setConnector(ConnectorState(client.connector,
+                    ConnectorPhase.CONNECTED,
+                    state.accountName.ifBlank { "متصل بحسابك" },
+                    System.currentTimeMillis()))
+                AppState.statusLine.value = "Connected ${client.connector.displayName}"
+                if (!already) {
+                    AppState.step(ctx, "Connected ${client.connector.displayName}" +
+                        if (state.accountName.isNotBlank()) " — ${state.accountName}" else "")
+                }
+                refreshChats(ctx, client)
+            }
+            ConnectorPhase.CONNECTING -> {
+                AppState.setConnector(ConnectorState(client.connector,
+                    ConnectorPhase.CONNECTING, state.detail))
+                AppState.statusLine.value = "Connecting ${client.connector.displayName}"
+            }
+            ConnectorPhase.FAILED -> fail(ctx, client.connector, state.detail)
+            ConnectorPhase.DISCONNECTED -> {
+                AppState.setConnector(ConnectorState(client.connector,
+                    ConnectorPhase.DISCONNECTED, state.detail))
+                if (state.stage == LoginStage.DEFERRED) {
+                    AppState.statusLine.value = client.connector.displayName
+                    if (AppState.noticeGate.shouldShow("deferred:${client.connector.name}")) {
+                        AppState.addMessage(ctx, false, state.detail)
+                    }
+                    stopLiveBroadcast("لا عمل فعلي الآن")
+                }
+                if (state.stage == LoginStage.NEEDS_SETUP) {
+                    AppState.requestedScreen.value = AppScreen.SETTINGS
+                    stopLiveBroadcast("بانتظار الإعداد")
+                }
+            }
+        }
+        if (state.stage == LoginStage.WAIT_PHONE || state.stage == LoginStage.WAIT_CODE ||
+            state.stage == LoginStage.WAIT_PASSWORD || state.stage == LoginStage.WAIT_PAIRING) {
+            AppState.requestedScreen.value = AppScreen.SETTINGS
+        }
+    }
+
     private fun watchLogin(ctx: Context, client: ChatProtocolClient) {
         scope.launch {
             client.events.collect { event ->
                 when (event) {
-                    is ProtoEvent.LoginChanged -> {
-                        AppState.loginStates.value =
-                            AppState.loginStates.value + (client.connector to event.state)
-                        when (event.state.stage) {
-                            LoginStage.READY -> {
-                                AppState.setConnector(ConnectorState(client.connector,
-                                    ConnectorPhase.CONNECTED,
-                                    event.state.accountName.ifBlank { "متصل بحسابك" },
-                                    System.currentTimeMillis()))
-                                AppState.statusLine.value = "Connected ${client.connector.displayName}"
-                                AppState.step(ctx, "Connected ${client.connector.displayName}" +
-                                    if (event.state.accountName.isNotBlank())
-                                        " — ${event.state.accountName}" else "")
-                                refreshChats(ctx, client)
-                            }
-                            LoginStage.FAILED -> fail(ctx, client.connector, event.state.detail)
-                            LoginStage.DEFERRED -> {
-                                // Honest end state, never an endless Connecting.
-                                AppState.setConnector(ConnectorState(client.connector,
-                                    ConnectorPhase.DISCONNECTED, event.state.detail))
-                                AppState.statusLine.value = client.connector.displayName
-                                if (AppState.noticeGate.shouldShow(
-                                        "deferred:${client.connector.name}")) {
-                                    AppState.addMessage(ctx, false, event.state.detail)
-                                }
-                                stopLiveBroadcast("لا عمل فعلي الآن")
-                            }
-                            LoginStage.NEEDS_SETUP -> {
-                                AppState.setConnector(ConnectorState(client.connector,
-                                    ConnectorPhase.DISCONNECTED, event.state.detail))
-                                AppState.requestedScreen.value = AppScreen.SETTINGS
-                                stopLiveBroadcast("بانتظار الإعداد")
-                            }
-                            LoginStage.WAIT_PHONE, LoginStage.WAIT_CODE,
-                            LoginStage.WAIT_PASSWORD, LoginStage.WAIT_PAIRING -> {
-                                AppState.setConnector(ConnectorState(client.connector,
-                                    ConnectorPhase.CONNECTING, event.state.detail))
-                                AppState.requestedScreen.value = AppScreen.SETTINGS
-                            }
-                            else -> Unit
-                        }
-                    }
+                    is ProtoEvent.LoginChanged -> applyLoginState(ctx, client, event.state)
                     is ProtoEvent.Step -> AppState.step(ctx, event.text)
                     is ProtoEvent.MessageArrived -> {
                         val cur = AppState.liveChat.value
@@ -242,8 +267,7 @@ object AgentEngine {
     fun startLiveBroadcast(contract: TaskContract?, title: String) {
         liveJob?.cancel()
         val connector = contract?.connector
-        AppState.liveFrame("protocol", connector, title,
-            listOf("بدأ بث سطح عمل الوكيل داخل ${AppIdentity.NAME}…"))
+        AppState.liveFrame("protocol", connector, title, emptyList())
         liveJob = scope.launch {
             while (true) {
                 delay(500)
@@ -259,17 +283,14 @@ object AgentEngine {
                     phase?.let { add("${it.label} — ${elapsed} ثانية") }
                     login?.detail?.takeIf { it.isNotBlank() }?.let { add(it) }
                     AppState.activeContract.value?.let {
-                        add("الأمر المقفل: ${it.originalOrder.take(90)}")
-                    }
-                    liveChat?.let {
-                        add("المحادثة المفتوحة: ${it.title}")
-                        AppState.liveMessages.value.takeLast(4).forEach { m ->
-                            add((if (m.outgoing) "أنا: " else "${m.senderName}: ") + m.text.take(90))
+                        it.person?.takeIf { p -> p.isNotBlank() }?.let { p ->
+                            add("المحادثة: $p")
                         }
+                        add("الأمر: ${it.originalOrder.take(90)}")
                     }
                     if (lastStep.isNotBlank()) add(lastStep)
                     if (isEmpty()) add("أعمل الآن داخل ${connector?.displayName ?: AppIdentity.NAME}…")
-                }
+                }.distinct()
                 AppState.liveFrame("protocol", connector, cur.title, lines, cur.progressPercent)
             }
         }
@@ -282,7 +303,7 @@ object AgentEngine {
 
     fun stopAll(ctx: Context, reason: String) {
         AppState.stopLatched.value = true
-        job?.cancel(); job = null
+        executeJob?.cancel(); executeJob = null
         stopLiveBroadcast("توقف البث")
         val active = AppState.activeContract.value
         AppState.activeContract.value = null
@@ -305,16 +326,43 @@ object AgentEngine {
         instagramLinked = SecretStore.instagramReady(ctx),
     )
 
-    /** Connect inside EREN AGENT only. Never launches the real app. */
-    fun connect(ctx: Context, connector: ConnectorId) {
-        clearStopForNewOrder()
+    /**
+     * Connect inside EREN AGENT only. Never launches the real app.
+     * Idempotent: tapping an already Connected/Connecting account
+     * re-syncs every screen and touches nothing else — it never
+     * downgrades Connected to Connecting and never cancels a
+     * running order (live failure 2026-12-27).
+     */
+    fun connect(ctx: Context, connector: ConnectorId) = connectInternal(ctx, connector, userInitiated = true)
+
+    /** Background resume (service/boot): never clears a stop latch,
+     *  never interrupts work, connects only when truly disconnected. */
+    fun resumeConfigured(ctx: Context, connector: ConnectorId) =
+        connectInternal(ctx, connector, userInitiated = false)
+
+    private fun connectInternal(ctx: Context, connector: ConnectorId, userInitiated: Boolean) {
+        val client = if (connector == ConnectorId.YOUTUBE) null else clientFor(ctx, connector)
+        val phase = AppState.connectors.value[connector]?.phase ?: ConnectorPhase.DISCONNECTED
+        val stage = client?.loginState()?.stage ?: LoginStage.NOT_STARTED
+        if (!ConnectorStateSync.shouldStartConnect(
+                phase, stage, connectJobs[connector]?.isActive == true)) {
+            // Already connected/connecting: re-apply the real state so
+            // accounts, control and broadcast all agree, then stop.
+            if (client != null && stage == LoginStage.READY) {
+                applyLoginState(ctx, client, client.loginState())
+            }
+            return
+        }
+        if (userInitiated) clearStopForNewOrder()
         val missing = RequirementGate.missingForConnect(connector, setupState(ctx))
             .filter { it != Requirement.YOUTUBE_LINK }
         if (missing.isNotEmpty()) {
             AppState.setConnector(ConnectorState(connector, ConnectorPhase.DISCONNECTED,
                 "بانتظار الإعداد"))
-            AppState.showSetupOnce(ctx, missing)
-            AppState.requestedScreen.value = AppScreen.SETTINGS
+            if (userInitiated) {
+                AppState.showSetupOnce(ctx, missing)
+                AppState.requestedScreen.value = AppScreen.SETTINGS
+            }
             return
         }
         AppState.clearSetup()
@@ -322,28 +370,33 @@ object AgentEngine {
         AppState.statusLine.value = "Connecting ${connector.displayName}"
         val contract = TaskContract("connect-" + System.currentTimeMillis(),
             "اتصال", connector, action = AgentAction.OPEN)
-        startLiveBroadcast(contract, "الاتصال بـ${connector.displayName} من داخل ${AppIdentity.NAME}")
-        job?.cancel()
-        job = scope.launch {
+        if (AppState.activeContract.value == null) {
+            startLiveBroadcast(contract, connector.displayName)
+        }
+        connectJobs[connector] = scope.launch {
             try {
                 val finished = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
                     if (connector == ConnectorId.YOUTUBE) connectYouTube(ctx)
-                    else clientFor(ctx, connector)?.start()
+                    else client?.start()
                     true
                 }
                 if (finished == null &&
                     AppState.connectors.value[connector]?.phase == ConnectorPhase.CONNECTING) {
                     fail(ctx, connector,
                         "انتهت مهلة الاتصال بـ${connector.displayName} دون رد. " +
-                            "تحقق من النت والبروكسي ثم حاول من جديد.")
-                    stopLiveBroadcast("انتهت مهلة الاتصال")
+                            "أعيد المحاولة تلقائياً بالخلفية.")
+                    if (AppState.activeContract.value == null) {
+                        stopLiveBroadcast("انتهت مهلة الاتصال")
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 fail(ctx, connector, "تعذر الاتصال: ${e.message}")
             } finally {
-                if (AppState.connectors.value[connector]?.phase != ConnectorPhase.CONNECTING) {
+                connectJobs.remove(connector)
+                if (AppState.activeContract.value == null &&
+                    AppState.connectors.value[connector]?.phase != ConnectorPhase.CONNECTING) {
                     stopLiveBroadcast("انتهى الاتصال")
                 }
             }
@@ -388,11 +441,11 @@ object AgentEngine {
             return
         }
         AppState.clearSetup()
-        job?.cancel()
+        executeJob?.cancel()
         AppState.activeContract.value = contract
         AppState.step(ctx, "بدأت تنفيذ أمرك داخل ${contract.connector.displayName}…")
         AgentForegroundService.start(ctx, "ينفذ أمرك داخل ${contract.connector.displayName}")
-        job = scope.launch {
+        executeJob = scope.launch {
             try {
                 executeInternal(ctx, contract)
             } catch (e: CancellationException) {
@@ -428,8 +481,12 @@ object AgentEngine {
                         "تعذر بدء ${contract.connector.displayName}. لم يُنفذ الأمر.")
                     return
                 }
-                startLiveBroadcast(contract, "أعمل داخل ${contract.connector.displayName}")
-                val login = withTimeoutOrNull(150_000) { client.start() } ?: run {
+                AppState.liveChat.value = null
+                AppState.liveMessages.value = emptyList()
+                startLiveBroadcast(contract,
+                    contract.person?.takeIf { it.isNotBlank() }
+                        ?.let { "محادثة $it" } ?: "أعمل داخل ${contract.connector.displayName}")
+                val login = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { client.start() } ?: run {
                     AppState.addMessage(ctx, false,
                         "انتهت مهلة اتصال ${contract.connector.displayName} أثناء تنفيذ أمرك. لم أدّعِ إرسالاً.")
                     return
@@ -501,7 +558,7 @@ object AgentEngine {
     }
 
     /** Login steps from settings, inside EREN AGENT only. */
-    const val CONNECT_TIMEOUT_MS = 45_000L
+    const val CONNECT_TIMEOUT_MS = 240_000L // Tor bootstrap (150s) + retry/fallback + getMe
 
     fun submitLogin(ctx: Context, connector: ConnectorId, kind: String, value: String) {
         val client = clientFor(ctx, connector) ?: return
@@ -576,7 +633,7 @@ class AgentForegroundService : Service() {
                     SecretStore.proxyConfigured(applicationContext)
             }
             if (ready && SecretStore.brainReady(applicationContext)) {
-                AgentEngine.connect(applicationContext, ConnectorId.TELEGRAM)
+                AgentEngine.resumeConfigured(applicationContext, ConnectorId.TELEGRAM)
             }
         }
         return START_STICKY

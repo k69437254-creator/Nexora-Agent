@@ -100,10 +100,6 @@ class BotTest {
     }
 
     @Test fun continuousBotConversationUntilStop() = runBlocking {
-        kotlinx.coroutines.withTimeout(15_000) { continuousBotScenario() }
-    }
-
-    private suspend fun continuousBotScenario() = kotlinx.coroutines.coroutineScope {
         val t = FakeTransport(); val b = bot(t); b.start()
         b.processUpdate(update(1, 42, "سارة", "هلا"))
         var stopped = false
@@ -168,5 +164,93 @@ class TorEmbeddedTest {
         org.junit.Assert.assertEquals(100, TorEmbedded.bootstrapPercent(
             "[notice] Bootstrapped 100% (done): Done"))
         org.junit.Assert.assertNull(TorEmbedded.bootstrapPercent("[notice] Opening Socks listener"))
+    }
+}
+
+/** 2.4.2 live-failure regressions: state sync, single-flight start,
+ *  cancellation honesty, step de-duplication. */
+class StateSyncTest {
+    @Test fun staleConnectingNeverDowngradesConnected() {
+        // Control said Connected, accounts stuck Connecting (04:00).
+        assertNull(ConnectorStateSync.phaseFor(
+            LoginStage.CONNECTING, ConnectorPhase.CONNECTED, LoginStage.READY))
+        assertEquals(ConnectorPhase.CONNECTED, ConnectorStateSync.phaseFor(
+            LoginStage.READY, ConnectorPhase.CONNECTING, LoginStage.READY))
+        assertEquals(ConnectorPhase.CONNECTING, ConnectorStateSync.phaseFor(
+            LoginStage.CONNECTING, ConnectorPhase.DISCONNECTED, LoginStage.CONNECTING))
+        assertEquals(ConnectorPhase.FAILED, ConnectorStateSync.phaseFor(
+            LoginStage.FAILED, ConnectorPhase.CONNECTING, LoginStage.FAILED))
+    }
+
+    @Test fun connectIsIdempotentWhenConnectedOrConnecting() {
+        assertFalse(ConnectorStateSync.shouldStartConnect(
+            ConnectorPhase.CONNECTED, LoginStage.READY, inFlight = false))
+        assertFalse(ConnectorStateSync.shouldStartConnect(
+            ConnectorPhase.CONNECTING, LoginStage.CONNECTING, inFlight = false))
+        assertFalse(ConnectorStateSync.shouldStartConnect(
+            ConnectorPhase.DISCONNECTED, LoginStage.NOT_STARTED, inFlight = true))
+        assertTrue(ConnectorStateSync.shouldStartConnect(
+            ConnectorPhase.DISCONNECTED, LoginStage.NOT_STARTED, inFlight = false))
+        assertTrue(ConnectorStateSync.shouldStartConnect(
+            ConnectorPhase.FAILED, LoginStage.FAILED, inFlight = false))
+    }
+
+    @Test fun routeRecoveryKeepsConnectedPhase() {
+        assertTrue(ConnectorStateSync.detailOnlyWhileConnected(
+            LoginStage.CONNECTING, ConnectorPhase.CONNECTED))
+        assertFalse(ConnectorStateSync.detailOnlyWhileConnected(
+            LoginStage.CONNECTING, ConnectorPhase.CONNECTING))
+    }
+
+    @Test fun torPercentStepsCollapseIntoOne() {
+        val gate = StepGate(windowMs = 90_000)
+        assertTrue(gate.shouldShow("Tor المدمج يتصل بالشبكة… 0%", 1_000))
+        assertFalse(gate.shouldShow("Tor المدمج يتصل بالشبكة… 14%", 2_000))
+        assertFalse(gate.shouldShow("Tor المدمج يتصل بالشبكة… 100%", 3_000))
+        assertTrue(gate.shouldShow("أعيد تشغيل Tor المدمج تلقائياً…", 4_000))
+        assertFalse(gate.shouldShow("أعيد تشغيل Tor المدمج تلقائياً…", 5_000))
+        assertTrue(gate.shouldShow("Tor المدمج يتصل بالشبكة… 0%", 200_000))
+    }
+
+    @Test fun concurrentStartsShareOneGetMe() = runBlocking {
+        var getMeCalls = 0
+        val t = object : BotTransport {
+            override suspend fun call(method: String, params: JSONObject): JSONObject {
+                if (method == "getMe") {
+                    getMeCalls++
+                    kotlinx.coroutines.delay(50)
+                    return JSONObject().put("result", JSONObject()
+                        .put("id", 777L).put("is_bot", true)
+                        .put("first_name", "Eren").put("username", "Eren_9bot"))
+                }
+                return JSONObject().put("result", JSONObject())
+            }
+        }
+        val b = TelegramBotClient(ctx = null, transport = t, tokenReady = { true },
+            loadOffset = { 0L }, saveOffset = {}, autoPoll = false)
+        val jobs = (1..5).map { launch { b.start() } }
+        jobs.forEach { it.join() }
+        assertEquals(1, getMeCalls)
+        assertEquals(LoginStage.READY, b.loginState().stage)
+        // Re-start when READY re-emits and stays READY, no new getMe.
+        assertEquals(LoginStage.READY, b.start().stage)
+        assertEquals(1, getMeCalls)
+        b.stop()
+    }
+
+    @Test fun cancelledStartNeverReportsFailed() = runBlocking {
+        val t = object : BotTransport {
+            override suspend fun call(method: String, params: JSONObject): JSONObject {
+                kotlinx.coroutines.delay(5_000)
+                return JSONObject().put("result", JSONObject())
+            }
+        }
+        val b = TelegramBotClient(ctx = null, transport = t, tokenReady = { true },
+            loadOffset = { 0L }, saveOffset = {}, autoPoll = false)
+        val job = launch { runCatching { b.start() } }
+        kotlinx.coroutines.delay(50)
+        job.cancel(); job.join()
+        assertNotEquals(LoginStage.FAILED, b.loginState().stage)
+        b.stop()
     }
 }

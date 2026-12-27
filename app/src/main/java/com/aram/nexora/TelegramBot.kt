@@ -3,7 +3,10 @@ package com.aram.nexora
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -153,7 +156,7 @@ class TelegramBotClient(
 
     override val connector = ConnectorId.TELEGRAM
     private val bus = ProtoEventBus()
-    override val events = bus.events
+    override val events: kotlinx.coroutines.flow.SharedFlow<ProtoEvent> = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     @Volatile private var netFails = 0
@@ -177,8 +180,22 @@ class TelegramBotClient(
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
     fun currentOffset(): Long = offset
 
-    override suspend fun start(): LoginState {
-        if (state.stage == LoginStage.READY && pollJob?.isActive == true) return state
+    private val startMutex = Mutex()
+
+    /**
+     * Single-flight start (live failure 2026-12-27): connect, execute
+     * and service-resume raced start() concurrently, spawning rival
+     * Tor bootstraps and cancelling each other. Now concurrent
+     * callers serialise and reuse the result; an already-READY bot
+     * re-emits its state so every screen re-syncs to Connected.
+     */
+    override suspend fun start(): LoginState = startMutex.withLock { startLocked() }
+
+    private suspend fun startLocked(): LoginState {
+        if (state.stage == LoginStage.READY && (pollJob?.isActive == true || !autoPoll)) {
+            setState(state)
+            return state
+        }
         if (!tokenReady()) {
             setState(LoginState(LoginStage.NEEDS_SETUP,
                 "ألصق توكن البوت مرة واحدة من الإعدادات."))
@@ -195,7 +212,7 @@ class TelegramBotClient(
             }
             if (!torOk) {
                 setState(LoginState(LoginStage.CONNECTING,
-                    "Tor ما أكمل، أجرّب SOCKS5 احتياطياً أخيراً…"))
+                    "Tor ما أكمل، أجرّب طريق احتياط أخيراً…"))
                 Socks5Auto.ensure(ctx) { step ->
                     setState(LoginState(LoginStage.CONNECTING, step))
                 }
@@ -225,6 +242,8 @@ class TelegramBotClient(
             fetchPhoto(id)
             if (autoPoll) startPolling()
             state
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: BotApiException) {
             setState(LoginState(LoginStage.FAILED, botErrorText(e)))
             state
@@ -247,9 +266,8 @@ class TelegramBotClient(
         } catch (e: Exception) {
             val c = ctx ?: throw e
             setState(LoginState(LoginStage.CONNECTING,
-                "الطريق الحالي مات، أعيد تشغيل Tor المدمج وأعيد التحقق…"))
-            TorEmbedded.stop()
-            val torOk = TorEmbedded.ensure(c) { step ->
+                "أعيد تشغيل Tor المدمج وأعيد التحقق…"))
+            val torOk = TorEmbedded.restart(c) { step ->
                 setState(LoginState(LoginStage.CONNECTING, step))
             }
             if (!torOk) {
@@ -304,6 +322,8 @@ class TelegramBotClient(
             while (isActive) {
                 try {
                     pollOnce(timeoutSec = 25); netFails = 0
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: BotApiException) {
                     if (e.code == 401 || e.code == 409) {
                         setState(LoginState(LoginStage.FAILED, botErrorText(e)))
@@ -316,16 +336,31 @@ class TelegramBotClient(
                     netFails++
                     if (netFails >= 3 && ctx != null) {
                         netFails = 0
+                        // One terse step per recovery episode; the
+                        // percent/progress detail goes to the login
+                        // detail (bot card + broadcast), never as a
+                        // flood of chat steps, and no proxy address
+                        // is ever shown.
                         bus.emit(ProtoEvent.Step(
-                            "مات طريق البوت، أعيد تشغيل Tor المدمج تلقائياً…"))
-                        TorEmbedded.stop()
-                        val torOk = TorEmbedded.ensure(ctx) { step ->
-                            bus.emit(ProtoEvent.Step(step))
+                            "أعيد تشغيل Tor المدمج تلقائياً…"))
+                        val torOk = TorEmbedded.restart(ctx) { step ->
+                            setState(LoginState(LoginStage.CONNECTING, step))
                         }
                         if (!torOk) {
                             Socks5Auto.invalidate(ctx)
                             Socks5Auto.ensure(ctx) { step ->
-                                bus.emit(ProtoEvent.Step(step))
+                                setState(LoginState(LoginStage.CONNECTING, step))
+                            }
+                        }
+                        if (state.stage == LoginStage.CONNECTING) {
+                            // Route recovered (or fallback found):
+                            // prove it with getMe before Connected.
+                            runCatching {
+                                transport.call("getMe", JSONObject())
+                                identity?.let { id ->
+                                    setState(LoginState(LoginStage.READY,
+                                        "البوت متصل: ${id.label}", id.label))
+                                }
                             }
                         }
                     }

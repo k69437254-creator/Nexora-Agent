@@ -706,3 +706,45 @@ versionCode 4، الحجم 13,677,195 بايت، SHA-256
 - حد صادق: نجاح CI ليس إثبات هاتف؛ الحكم تجربة آرام الحية لأمر التعريف والاستمرار والتوجيه والصورة والإيقاف والبث.
 - إضافة أثناء التنفيذ: عبارة شاشة الحسابات حرفياً «قم بإدارة حساباتك على مواقع التواصل الاجتماعي من خلال Eren Agent، وكيل ذكي مُتعدد المهام والقدرات، اختر تطبيقًا وقم بربطه بالوكيل.»
 - نتيجة 2.4.1: بناء #37 تشغيل 52033614131 Status Success حرفياً (كل الخطوات success)، أرتيفاكت eren-agent-debug-apk حجم 68,037,760 بايت بصمة sha256:735cca74036b79383d4fd5fdfe13dd7218567e778f23a7f43b575c7f131e1073، كود 679e22d ثم عبارة الحسابات 4ce28f9. رابط https://github.com/k69437254-creator/Nexora-Agent/actions/runs/52033614131 . التثبيت تحديث فوق الحالي دون حذف، والحكم تجربة آرام الحية.
+
+## EREN AGENT 2.4.2 — state-sync / Tor single-flight root fix (2026-12-27)
+
+Live failure on آرام's phone (04:00–04:06 Asia/Baghdad): control said
+«Connected Telegram — Eren (@Eren_9bot)» and «بدأت تنفيذ أمرك», while
+accounts stayed «Connecting / جارٍ الاتصال» and the broadcast was an
+empty duplicated «الاتصال بـTelegram من داخل EREN» text; then Tor died
+at 0%, free SOCKS5 lists flooded the chat with steps and a proxy
+address, and Tor percent steps flooded again (0% → 14% → 100%).
+
+Root causes found in code, fixed as one system:
+- Connect and execute shared ONE job: the foreground service calling
+  connect on every start cancelled the running order, an order
+  cancelled the connect, and connect() unconditionally downgraded
+  Connected → Connecting while an already-READY client start()
+  returned without emitting, so Connecting stuck forever.
+- Concurrent bot start() calls raced rival Tor bootstraps on one
+  SocksPort; poll-recovery stop()ed Tor another caller was
+  bootstrapping (Tor died at 0%); cancellation was caught as FAILED.
+- Connect timeout 45s was shorter than Tor's 150s bootstrap ceiling.
+- Tor ran with AvoidDiskWrites, forcing a cold 0% bootstrap each time.
+- SOCKS5 fallback steps exposed the proxy address and flooded chat;
+  Tor percent steps flooded chat; broadcast duplicated its title.
+
+Fix: separate execute/connect jobs; connect idempotent (already
+Connected/Connecting re-syncs and touches nothing); background resume
+never clears the stop latch; ONE writer (applyLoginState +
+ConnectorStateSync) for connector phase on every screen, stale
+CONNECTING never downgrades Connected, route recovery keeps Connected;
+bot start and Tor ensure/restart single-flight (mutex, atomic restart,
+free local port, 0%-stall retry once); cancellation never FAILED;
+connect/execute login timeout 240s; Tor cache persisted in its data
+directory; SOCKS5 remains last-resort only, no address ever shown,
+terse steps, StepGate collapses repeated/percent steps; broadcast
+shows the real conversation (or real work lines) only, no duplicated
+«الاتصال بـTelegram من داخل EREN» title; «أوامر للوكيل»/«بدّل لرد مباشر»
+small above the broadcast frame under «غرفة المراقبة»; LIVE badge
+small in the corner. versionCode 23, versionName 2.4.2.
+
+Local tests: BotTest + StateSyncTest + ProtocolTest OK (25 tests)
+via kotlinc (Gradle daemon broken locally). CI is not phone proof;
+آرام's live retest judges.
