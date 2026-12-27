@@ -92,7 +92,7 @@ private val Red = Color(0xFFE11D2E)
 private val Crimson = Color(0xFF8F0F1D)
 
 /**
- * EREN AGENT 2.9.0 — غرفة مراقبة فقط.
+ * EREN AGENT 2.9.1 — غرفة مراقبة فقط، بشاشة ترحيب دائمة.
  *
  * البوت يعيش على الخادم ويعمل هناك بلا انقطاع؛ هذا التطبيق لا يحمل
  * توكن بوت ولا مفاتيح عقل ولا خدمة خلفية ولا Tor، ولا يقطع اتصال
@@ -200,6 +200,7 @@ private fun ErenMonitorApp() {
     val context = LocalContext.current
     var code by remember { mutableStateOf(PairingStore.load(context)) }
     var changingCode by remember { mutableStateOf(false) }
+    var welcomed by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Image(
@@ -220,35 +221,78 @@ private fun ErenMonitorApp() {
             )
         )
         val current = code
-        if (current == null || changingCode) {
-            BackHandler(enabled = changingCode && current != null) { changingCode = false }
-            PairingScreen(
-                hasExisting = current != null,
-                onCancel = if (current != null) ({ changingCode = false }) else null,
-                onSubmit = { normalized ->
-                    PairingStore.save(context, normalized)
-                    code = normalized
-                    changingCode = false
-                },
-            )
-        } else {
-            MonitorRoom(code = current, onChangeCode = { changingCode = true })
+        when {
+            changingCode -> {
+                BackHandler(enabled = current != null) { changingCode = false }
+                PairingScreen(
+                    hasExisting = current != null,
+                    onCancel = if (current != null) ({ changingCode = false }) else null,
+                    onSubmit = { normalized ->
+                        PairingStore.save(context, normalized)
+                        code = normalized
+                        changingCode = false
+                        welcomed = true
+                    },
+                )
+            }
+            !welcomed -> {
+                // شاشة الترحيب الدائمة عند كل فتح: برمز محفوظ لا خانة
+                // ولا زر، انتقال تلقائي بعد لحظة أو بلمسة؛ وبلا رمز
+                // تظهر الخانة والزر كما كانت.
+                WelcomeScreen(
+                    savedCode = current,
+                    onEnter = { welcomed = true },
+                    onSubmit = { normalized ->
+                        PairingStore.save(context, normalized)
+                        code = normalized
+                        welcomed = true
+                    },
+                )
+            }
+            current != null -> {
+                MonitorRoom(code = current, onChangeCode = { changingCode = true })
+            }
         }
     }
 }
 
-/** شاشة إدخال رمز الاقتران — مرة واحدة، ويُحفظ مشفراً بالتطبيق. */
+/**
+ * شاشة الترحيب الدائمة عند كل فتح، بنفس فخامة شاشة الدخول.
+ * برمز محفوظ: وصف ترحيبي قصير فقط، بلا خانة ولا زر ربط، وانتقال
+ * تلقائي لغرفة المراقبة بعد لحظة قصيرة أو بلمسة. بلا رمز: وصف
+ * الاقتران وخانته وزره كما كانت.
+ */
 @Composable
-private fun PairingScreen(
-    hasExisting: Boolean,
-    onCancel: (() -> Unit)?,
+private fun WelcomeScreen(
+    savedCode: String?,
+    onEnter: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
-    var input by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    if (WelcomeFlow.screenFor(savedCode) == WelcomeFlow.Screen.WELCOME_AUTO_ENTER) {
+        LaunchedEffect(savedCode) {
+            delay(WelcomeFlow.AUTO_ENTER_DELAY_MS)
+            onEnter()
+        }
+        WelcomeScaffold(
+            description = "حيث لا يصل آرام، يصل ظلّه. غرفة مراقبة إيرين، " +
+                "وكيل آرام الشخصي، محادثاته وردوده أمامك مباشرة، " +
+                "يعمل على الخادم بصمت ولا ينقطع.",
+            modifier = Modifier.clickable { onEnter() },
+        )
+    } else {
+        PairingScreen(hasExisting = false, onCancel = null, onSubmit = onSubmit)
+    }
+}
 
+/** هيكل شاشة الترحيب/الاقتران الفخم: أيقونة واسم ووصف، ثم محتوى اختياري. */
+@Composable
+private fun WelcomeScaffold(
+    description: String,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit = {},
+) {
     Column(
-        Modifier.fillMaxSize().padding(horizontal = 28.dp),
+        modifier.fillMaxSize().padding(horizontal = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -271,12 +315,30 @@ private fun PairingScreen(
         )
         Spacer(Modifier.height(14.dp))
         Text(
-            "أدخل رمز الاقتران مرة واحدة حتى يتصل التطبيق بقناة المراقبة " +
-                "المشفّرة ويعرض محادثات إيرين وردوده مباشرة. " +
-                "البوت يبقى يعمل على الخادم، والتطبيق لا يقطع اتصاله.",
+            description,
             color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center,
             lineHeight = 22.sp,
         )
+        content()
+    }
+}
+
+/** شاشة إدخال رمز الاقتران — مرة واحدة، ويُحفظ مشفراً بالتطبيق. */
+@Composable
+private fun PairingScreen(
+    hasExisting: Boolean,
+    onCancel: (() -> Unit)?,
+    onSubmit: (String) -> Unit,
+) {
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    WelcomeScaffold(
+        description = "حيث لا يصل آرام، يصل ظلّه. غرفة مراقبة إيرين، " +
+            "وكيل آرام الشخصي، محادثاته وردوده أمامك مباشرة، " +
+            "يعمل على الخادم بصمت ولا ينقطع.\n" +
+            "أدخل رمز الاقتران مرة واحدة لفتح الغرفة.",
+    ) {
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(
             value = input,
