@@ -153,7 +153,7 @@ class TelegramBotClient(
 
     override val connector = ConnectorId.TELEGRAM
     private val bus = ProtoEventBus()
-    override val events: Flow<ProtoEvent> = bus.events
+    override val events = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     @Volatile private var netFails = 0

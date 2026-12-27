@@ -29,7 +29,7 @@ class TelegramProtocolClient(
 ) : ChatProtocolClient {
     override val connector = ConnectorId.TELEGRAM
     private val bus = ProtoEventBus()
-    override val events: Flow<ProtoEvent> = bus.events
+    override val events = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: TdlClient? = null
     private var updatesJob: Job? = null

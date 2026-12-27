@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.Flow
 class WhatsAppProtocolClient(private val ctx: Context) : ChatProtocolClient {
     override val connector = ConnectorId.WHATSAPP
     private val bus = ProtoEventBus()
-    override val events: Flow<ProtoEvent> = bus.events
+    override val events = bus.events
 
     @Volatile private var state = LoginState(
         LoginStage.DEFERRED,
