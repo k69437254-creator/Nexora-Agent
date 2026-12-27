@@ -2,25 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- EREN AGENT 2.9.0: غرفة مراقبة فقط. البوت يعيش على الخادم؛
+         التطبيق يتصل بقناة المراقبة المشفّرة (MQTT/TLS) فقط، بلا
+         خدمة خلفية ولا إنذار ولا إقلاع ولا توكن بوت ولا موصلات. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <!-- Exact minute alarm chain: precise wakeups and the Android
-         foreground-service-start exemption, so the agent re-raises
-         itself with the app closed (آرام 2026-12-27, 24h condition). -->
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
     <application
-        android:name=".ErenApplication"
         android:allowBackup="false"
-        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="EREN AGENT"
@@ -41,27 +30,6 @@
             android:name=".CrashActivity"
             android:exported="false" />
 
-        <activity
-            android:name=".OAuthRedirectActivity"
-            android:exported="true"
-            android:launchMode="singleTop">
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="com.aram.nexora" android:host="oauth2redirect" />
-            </intent-filter>
-        </activity>
-
-        <receiver
-            android:name=".BootReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
-
         <!-- Startup initializers are not used; removing the merged provider
              prevents a launch crash when a library initializer class is
              absent (ProcessLifecycleInitializer in 2.1.0). -->
@@ -73,19 +41,5 @@
         <receiver
             android:name="androidx.profileinstaller.ProfileInstallReceiver"
             tools:node="remove" />
-
-        <receiver
-            android:name=".BackgroundAlarmReceiver"
-            android:exported="false" />
-
-        <service
-            android:name=".AgentForegroundService"
-            android:exported="false"
-            android:stopWithTask="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Social connector agent executing user orders in real apps" />
-        </service>
     </application>
 </manifest>
