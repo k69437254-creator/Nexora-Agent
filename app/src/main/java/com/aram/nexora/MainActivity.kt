@@ -681,7 +681,7 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
     ) {
         item {
             Text("حساباتك", color = Ivory, fontSize = 30.sp, fontWeight = FontWeight.Black)
-            Text("اختر حساباً، ثم اكتب أمرك بلوحة التحكم. الوكيل يشتغل بالخلفية.", color = Muted, fontSize = 14.sp)
+            Text("قم بإدارة حساباتك على مواقع التواصل الاجتماعي من خلال Eren Agent، وكيل ذكي مُتعدد المهام والقدرات، اختر تطبيقًا وقم بربطه بالوكيل.", color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
         }
         item { SetupChecklist(onOpenSettings) }
         item { SetupBanner(onOpenSettings) }
