@@ -60,6 +60,7 @@ class MqttClient(
         closedByUser = false
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val sock = factory.createSocket() as SSLSocket
+        sock.tcpNoDelay = true
         sock.connect(InetSocketAddress(host, port), timeoutMs)
         sock.soTimeout = timeoutMs
         sock.startHandshake()
@@ -70,7 +71,7 @@ class MqttClient(
         output = out
 
         // CONNECT
-        writePacket(MqttPackets.connect(clientId, keepAliveSec))
+        writePacket(MqttPackets.connect(clientId, keepAliveSec, cleanSession = false))
         val connack = MqttPackets.readPacket(inp)
             ?: throw IOException("انقطع الاتصال قبل CONNACK")
         if (connack.type != MqttPackets.CONNACK) {
@@ -91,7 +92,7 @@ class MqttClient(
         if (granted == 0x80) throw IOException("رفض الوسيط الاشتراك")
 
         // من هنا الاتصال حيّ فعلاً: قراءة مستمرة + نبض keepalive.
-        sock.soTimeout = 0
+        sock.soTimeout = (keepAliveSec * 1000 * 3) / 2
         connected = true
         readerThread = Thread({ readLoop(inp) }, "eren-mqtt-reader").apply {
             isDaemon = true; start()

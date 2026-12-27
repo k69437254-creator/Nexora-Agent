@@ -1,4 +1,4 @@
-502c4ca711e84b921ca742620243206368163f31c8595c4076e193714c89ae53  app/src/main/res/drawable-nodpi/eren_background.jpg
+07a86d19642b9b8e012bad08fe3e5ba0506f658e4ece78bb998d53c9cead4946  app/src/main/res/drawable-nodpi/eren_background.jpg
 fd09c7dfeee55b07653f2c813582e9665ff018a163e641defa412666e18a3986  app/src/main/res/drawable-nodpi/eren_icon.jpg
 09fc99b2fdef769edff9ce8e89836df093528c0bd85d2d31eeeaa6ac378861cf  app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
 1bef56323e81f6d2652bc338a264c2049618317c66a867f8be456457608d0bec  app/src/main/res/mipmap-hdpi/ic_launcher.png

@@ -1,0 +1,182 @@
+package com.aram.nexora
+
+import android.content.Context
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+
+/** بوابة إشعار: وارد حقيقي جديد فقط، لا رد إيرين ولا snapshot قديم. */
+object NotificationGate {
+    fun shouldNotify(event: MonitorEvent, seenIds: Set<String>): Boolean =
+        event.kind == "incoming" && event.id.isNotEmpty() && event.id !in seenIds
+}
+
+/** مخزن أحداث بدedupe ودمج snapshot دون فقدان أحداث حية أحدث. */
+class EventStore {
+    private val byId = LinkedHashMap<String, MonitorEvent>()
+    @Synchronized fun add(event: MonitorEvent): Boolean {
+        if (event.id.isNotEmpty() && byId.containsKey(event.id)) return false
+        byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
+        while (byId.size > 500) byId.remove(byId.keys.first())
+        return true
+    }
+    @Synchronized fun addSnapshot(events: List<MonitorEvent>): List<MonitorEvent> =
+        events.filter { add(it) }
+    @Synchronized fun all(): List<MonitorEvent> =
+        byId.values.sortedBy { it.ts }
+    @Synchronized fun ids(): Set<String> = byId.keys.toSet()
+}
+
+/**
+ * اتصال مراقبة واحد بعملية التطبيق، بوسيطين معاً (EMQX العالمي
+ * والصيني) ودedupe، إعادة اتصال فورية بتراجع قصير، keepalive
+ * 30 ثانية، وطلب snapshot فوري عند كل اتصال. خدمة الإشعارات
+ * تبقي العملية حية بالخلفية، والواجهة تراقب الحالة نفسها.
+ */
+object MonitorConnection {
+    interface Listener {
+        fun onEvents(events: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean)
+        fun onState(connected: Boolean, status: String)
+    }
+
+    private val brokers = listOf("broker.emqx.io", "broker-cn.emqx.io")
+    private val listeners = CopyOnWriteArrayList<Listener>()
+    private val store = EventStore()
+    private val clients = HashMap<String, MqttClient>()
+    private val connectedHosts = HashSet<String>()
+    @Volatile private var code: String? = null
+    @Volatile var connected: Boolean = false
+        private set
+    @Volatile var status: String = "جاري الاتصال بقناة المراقبة…"
+        private set
+
+    fun addListener(listener: Listener) {
+        listeners.add(listener)
+        listener.onEvents(store.all(), emptyList(), true)
+        listener.onState(connected, status)
+    }
+    fun removeListener(listener: Listener) { listeners.remove(listener) }
+    fun events(): List<MonitorEvent> = store.all()
+
+    @Synchronized
+    fun start(context: Context, pairingCode: String) {
+        if (code == pairingCode && clients.isNotEmpty()) return
+        stopLocked()
+        code = pairingCode
+        val deviceId = deviceId(context)
+        brokers.forEach { host -> thread(name = "eren-mon-$host", isDaemon = true) {
+            runBroker(host, pairingCode, deviceId)
+        } }
+    }
+
+    @Synchronized
+    fun stop() { stopLocked(); code = null }
+
+    private fun stopLocked() {
+        clients.values.forEach { runCatching { it.disconnect() } }
+        clients.clear(); connectedHosts.clear(); connected = false
+    }
+
+    private fun deviceId(context: Context): String {
+        val prefs = context.getSharedPreferences("eren_monitor", Context.MODE_PRIVATE)
+        prefs.getString("device_id", null)?.let { return it }
+        val bytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
+        val id = bytes.joinToString("") { "%02x".format(it) }
+        prefs.edit().putString("device_id", id).apply()
+        return id
+    }
+
+    private fun runBroker(host: String, pairingCode: String, deviceId: String) {
+        val key = MonitorCrypto.deriveKey(pairingCode)
+        val eventsTopic = MonitorCrypto.eventsTopic(pairingCode)
+        var backoffMs = 500L
+        while (code == pairingCode) {
+            val client = MqttClient(
+                host = host, clientId = "eren-mon-$deviceId-${host.hashCode().toString(16)}",
+                keepAliveSec = 30,
+            )
+            synchronized(this) { clients[host] = client }
+            val done = java.util.concurrent.CountDownLatch(1)
+            client.listener = object : MqttClient.Listener {
+                override fun onMessage(topic: String, payload: ByteArray) {
+                    if (topic != eventsTopic) return
+                    val json = MonitorCrypto.open(key, String(payload, Charsets.UTF_8)) ?: return
+                    when (val incoming = MonitorProtocol.parseIncoming(json)) {
+                        is MonitorProtocol.Incoming.Snapshot -> {
+                            val fresh = store.addSnapshot(incoming.events)
+                            emit(fresh, true)
+                        }
+                        is MonitorProtocol.Incoming.Single -> {
+                            if (store.add(incoming.event)) emit(listOf(incoming.event), false)
+                        }
+                        MonitorProtocol.Incoming.Invalid -> Unit
+                    }
+                }
+                override fun onDisconnected(reason: String) {
+                    done.countDown()
+                }
+            }
+            try {
+                client.connectAndSubscribe(eventsTopic, timeoutMs = 8_000)
+                backoffMs = 500L
+                synchronized(this) {
+                    connectedHosts.add(host); connected = true
+                    status = "متصل — البث حي"
+                }
+                emitState()
+                // snapshot فوري عند الفتح/إعادة الوصل، لا انتظار نبض.
+                val wire = MonitorCrypto.seal(key, """{"kind":"snapshot_request"}""")
+                client.publish(MonitorCrypto.cmdTopic(pairingCode),
+                    wire.toByteArray(Charsets.UTF_8)) { }
+                done.await()
+            } catch (e: Exception) {
+                if (code != pairingCode) break
+            } finally {
+                synchronized(this) {
+                    connectedHosts.remove(host)
+                    connected = connectedHosts.isNotEmpty()
+                    if (!connected) status = "انقطع الاتصال — إعادة فورية…"
+                    if (clients[host] === client) clients.remove(host)
+                }
+                runCatching { client.disconnect() }
+                emitState()
+            }
+            if (code != pairingCode) break
+            Thread.sleep(backoffMs)
+            backoffMs = minOf(backoffMs * 2, 8_000L)
+        }
+    }
+
+    private fun emit(fresh: List<MonitorEvent>, fromSnapshot: Boolean) {
+        val all = store.all()
+        listeners.forEach { runCatching { it.onEvents(all, fresh, fromSnapshot) } }
+    }
+    private fun emitState() {
+        listeners.forEach { runCatching { it.onState(connected, status) } }
+    }
+
+    /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */
+    fun publishCommand(text: String, mode: String, onResult: (Boolean) -> Unit) {
+        val pairingCode = code ?: return onResult(false)
+        val targets = synchronized(this) {
+            clients.entries.filter { it.key in connectedHosts }.map { it.value }
+        }
+        if (targets.isEmpty()) return onResult(false)
+        val id = "cmd-" + System.currentTimeMillis() + "-" +
+            SecureRandom().nextInt(1_000_000)
+        val json = MonitorProtocol.buildCommand(id, System.currentTimeMillis(), text, mode)
+        val wire = MonitorCrypto.seal(MonitorCrypto.deriveKey(pairingCode), json)
+            .toByteArray(Charsets.UTF_8)
+        val topic = MonitorCrypto.cmdTopic(pairingCode)
+        val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+        targets.forEach { client ->
+            client.publish(topic, wire) { ok ->
+                if (ok && answered.compareAndSet(false, true)) onResult(true)
+            }
+        }
+        thread(isDaemon = true) {
+            Thread.sleep(10_000)
+            if (answered.compareAndSet(false, true)) onResult(false)
+        }
+    }
+}

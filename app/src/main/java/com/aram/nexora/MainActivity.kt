@@ -96,7 +96,7 @@ private val Red = Color(0xFFE11D2E)
 private val Crimson = Color(0xFF8F0F1D)
 
 /**
- * EREN AGENT 2.9.1 — غرفة مراقبة فقط، بشاشة ترحيب دائمة.
+ * EREN AGENT 2.9.2 — غرفة مراقبة فقط، بشاشة ترحيب دائمة.
  *
  * البوت يعيش على الخادم ويعمل هناك بلا انقطاع؛ هذا التطبيق لا يحمل
  * توكن بوت ولا مفاتيح عقل ولا خدمة خلفية ولا Tor، ولا يقطع اتصال
@@ -206,6 +206,23 @@ private fun ErenMonitorApp() {
     var changingCode by remember { mutableStateOf(false) }
     var welcomed by remember { mutableStateOf(false) }
 
+    LaunchedEffect(code) {
+        val current = code
+        if (!current.isNullOrBlank()) {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                val activity = context as? android.app.Activity
+                if (activity != null && activity.checkSelfPermission(
+                        android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    activity.requestPermissions(
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2902)
+                }
+            }
+            runCatching { MonitorService.start(context.applicationContext) }
+            MonitorConnection.start(context.applicationContext, current)
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Image(
             painter = painterResource(R.drawable.eren_background),
@@ -217,9 +234,9 @@ private fun ErenMonitorApp() {
             Modifier.fillMaxSize().background(
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xFF16060A).copy(alpha = 0.82f),
-                        Bg2.copy(alpha = 0.90f),
-                        Bg.copy(alpha = 0.96f),
+                        Color(0xFF16060A).copy(alpha = 0.45f),
+                        Bg2.copy(alpha = 0.62f),
+                        Bg.copy(alpha = 0.82f),
                     )
                 )
             )
@@ -271,9 +288,9 @@ private fun ErenMonitorApp() {
                             Modifier.fillMaxSize().background(
                                 Brush.verticalGradient(
                                     listOf(
-                                        Color(0xFF16060A).copy(alpha = 0.82f),
-                                        Bg2.copy(alpha = 0.90f),
-                                        Bg.copy(alpha = 0.96f),
+                                        Color(0xFF16060A).copy(alpha = 0.45f),
+                                        Bg2.copy(alpha = 0.62f),
+                                        Bg.copy(alpha = 0.82f),
                                     )
                                 )
                             )
@@ -448,85 +465,25 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     var draft by remember(code) { mutableStateOf("") }
     var sending by remember(code) { mutableStateOf(false) }
     var sendStatus by remember(code) { mutableStateOf<String?>(null) }
-    val clientHolder = remember(code) { arrayOfNulls<MqttClient>(1) }
     val listState = rememberLazyListState()
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     DisposableEffect(code) {
-        val key = MonitorCrypto.deriveKey(code)
-        val eventsTopic = MonitorCrypto.eventsTopic(code)
-        var job: Job? = null
-        job = scope.launch(Dispatchers.IO) {
-            var backoffMs = 2_000L
-            while (isActive) {
-                val disconnected = CompletableDeferred<String>()
-                val client = MqttClient(clientId = newClientId())
-                clientHolder[0] = client
-                client.listener = object : MqttClient.Listener {
-                    override fun onMessage(topic: String, payload: ByteArray) {
-                        if (topic != eventsTopic) return
-                        val json = MonitorCrypto.open(key, String(payload, Charsets.UTF_8))
-                            ?: return // عبث أو مفتاح خاطئ: لا يُعرض أبداً
-                        val incoming = MonitorProtocol.parseIncoming(json)
-                        scope.launch(Dispatchers.Main) {
-                            when (incoming) {
-                                is MonitorProtocol.Incoming.Snapshot -> {
-                                    events.clear()
-                                    events.addAll(incoming.events.sortedBy { it.ts })
-                                }
-                                is MonitorProtocol.Incoming.Single -> {
-                                    val e = incoming.event
-                                    if (e.id.isEmpty() || events.none { it.id == e.id }) {
-                                        events.add(e)
-                                        while (events.size > 500) events.removeAt(0)
-                                    }
-                                }
-                                MonitorProtocol.Incoming.Invalid -> Unit
-                            }
-                        }
-                    }
-
-                    override fun onDisconnected(reason: String) {
-                        if (!disconnected.isCompleted) disconnected.complete(reason)
-                    }
+        MonitorConnection.start(context.applicationContext, code)
+        val listener = object : MonitorConnection.Listener {
+            override fun onEvents(all: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean) {
+                scope.launch(Dispatchers.Main) {
+                    events.clear(); events.addAll(all)
                 }
-                try {
-                    withContext(Dispatchers.Main) {
-                        connected = false
-                        status = "جاري الاتصال بقناة المراقبة…"
-                    }
-                    client.connectAndSubscribe(eventsTopic)
-                    backoffMs = 2_000L
-                    withContext(Dispatchers.Main) {
-                        connected = true
-                        status = "متصل — البث حي"
-                    }
-                    val reason = disconnected.await()
-                    withContext(Dispatchers.Main) {
-                        connected = false
-                        status = "$reason — إعادة الاتصال…"
-                    }
-                } catch (e: Exception) {
-                    if (!isActive) break
-                    val waitSec = backoffMs / 1000
-                    withContext(Dispatchers.Main) {
-                        connected = false
-                        status = "تعذّر الاتصال بقناة المراقبة: " +
-                            "${e.message ?: "خطأ شبكة"} — إعادة محاولة بعد ${waitSec}ث"
-                    }
-                    delay(backoffMs)
-                    backoffMs = minOf(backoffMs * 2, 30_000L)
-                } finally {
-                    runCatching { client.disconnect() }
-                    if (clientHolder[0] === client) clientHolder[0] = null
+            }
+            override fun onState(isConnected: Boolean, newStatus: String) {
+                scope.launch(Dispatchers.Main) {
+                    connected = isConnected; status = newStatus
                 }
-                if (isActive) delay(1_000L)
             }
         }
-        onDispose {
-            job?.cancel()
-            clientHolder[0]?.disconnect()
-            clientHolder[0] = null
-        }
+        MonitorConnection.addListener(listener)
+        onDispose { MonitorConnection.removeListener(listener) }
     }
 
     LaunchedEffect(events.size) {
@@ -539,8 +496,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         val text = draft.trim()
         val currentMode = mode ?: return
         if (text.isEmpty() || sending) return
-        val client = clientHolder[0]
-        if (!connected || client == null) {
+        if (!connected) {
             sendStatus = "مو متصل بقناة المراقبة — ما انرسل شي. انتظر رجوع الاتصال."
             return
         }
@@ -548,18 +504,10 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         sendStatus = null
         scope.launch(Dispatchers.IO) {
             val ack = CompletableDeferred<Boolean>()
-            val json = MonitorProtocol.buildCommand(
-                id = newClientId() + "-" + System.currentTimeMillis(),
-                ts = System.currentTimeMillis(),
-                text = text,
-                mode = currentMode,
-            )
-            val wire = MonitorCrypto.seal(MonitorCrypto.deriveKey(code), json)
-            client.publish(
-                MonitorCrypto.cmdTopic(code),
-                wire.toByteArray(Charsets.UTF_8),
-            ) { ok -> if (!ack.isCompleted) ack.complete(ok) }
-            val ok = withTimeoutOrNull(10_000L) { ack.await() } ?: false
+            MonitorConnection.publishCommand(text, currentMode) { ok ->
+                if (!ack.isCompleted) ack.complete(ok)
+            }
+            val ok = withTimeoutOrNull(12_000L) { ack.await() } ?: false
             withContext(Dispatchers.Main) {
                 sending = false
                 if (ok) {
