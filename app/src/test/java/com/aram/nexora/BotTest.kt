@@ -351,3 +351,113 @@ class BackgroundTest {
         assertNotEquals(IntroPolicy.intro(0), IntroPolicy.intro(1))
     }
 }
+
+class OwnerControlTest {
+    @Test fun ownerLinksParsedPublicAndPrivate() {
+        assertEquals(OwnerCommand.PublicLink("mychannel"),
+            OwnerCommandPolicy.parse("https://t.me/mychannel"))
+        assertEquals(OwnerCommand.PublicLink("mygroup"),
+            OwnerCommandPolicy.parse("انضم لهذا الگروب t.me/mygroup"))
+        assertEquals(OwnerCommand.PublicLink("chan"),
+            OwnerCommandPolicy.parse("اشترك بقناة t.me/chan"))
+        val invite = OwnerCommandPolicy.parse("ادخل https://t.me/+AbCdEfGh123456")
+        assertTrue(invite is OwnerCommand.InviteLink)
+        // Invite hash itself is never kept, only a fingerprint.
+        assertFalse((invite as OwnerCommand.InviteLink).fingerprint
+            .contains("AbCdEfGh"))
+        // A link merely mentioned in chat is not an order.
+        assertNull(OwnerCommandPolicy.parse("شفت منشور بقناة t.me/news اليوم وكان حلو هواي"))
+    }
+
+    @Test fun publishOnlyOnExplicitDictatedOrder() {
+        val p = OwnerCommandPolicy.parse("انشر: باجر عدنا بث مباشر الساعة تسعة")
+        assertTrue(p is OwnerCommand.Publish)
+        assertEquals("باجر عدنا بث مباشر الساعة تسعة", (p as OwnerCommand.Publish).text)
+        val p2 = OwnerCommandPolicy.parse("انشر هذا المنشور: أهلاً بالجميع")
+        assertEquals("أهلاً بالجميع", (p2 as OwnerCommand.Publish).text)
+        // Negation/question/mention never publish.
+        assertNull(OwnerCommandPolicy.parse("لا تنشر شي اليوم"))
+        assertNull(OwnerCommandPolicy.parse("ليش نشرت البارحة؟"))
+        assertNull(OwnerCommandPolicy.parse("شنو رأيك بالنشر بالقناة؟"))
+        assertNull(OwnerCommandPolicy.parse("انشر"))
+    }
+
+    @Test fun groupTalkOnlyOnMentionOrReply() {
+        assertFalse(TelegramBotLimits.shouldAutoReply(
+            "supergroup", "هلا شباب شلونكم", "Eren_9bot", false,
+            replyToBot = false, isChannelComment = false))
+        assertTrue(TelegramBotLimits.shouldAutoReply(
+            "supergroup", "ايرين شنو رأيك؟", "Eren_9bot", false,
+            replyToBot = false, isChannelComment = false))
+        assertTrue(TelegramBotLimits.shouldAutoReply(
+            "group", "@Eren_9bot جاوب", "Eren_9bot", false,
+            replyToBot = false, isChannelComment = false))
+        assertTrue(TelegramBotLimits.shouldAutoReply(
+            "supergroup", "تمام وياك", "Eren_9bot", false,
+            replyToBot = true, isChannelComment = false))
+        // Channel posts never answered; their comments always are.
+        assertFalse(TelegramBotLimits.shouldAutoReply(
+            "channel", "ايرين", "Eren_9bot", false,
+            replyToBot = false, isChannelComment = false))
+        assertTrue(TelegramBotLimits.shouldAutoReply(
+            "supergroup", "منشور حلو", "Eren_9bot", false,
+            replyToBot = false, isChannelComment = true))
+        assertFalse(GroupPolicy.mentionsEren("ايريني", "Eren_9bot"))
+    }
+
+    @Test fun introOnceAndPublishTargetRules() {
+        val chan = BotTarget("-1001", "قناتي", "mychan", "channel",
+            "administrator", canPost = true, linkedChatId = "-1002")
+        assertTrue(chan.needsIntro)
+        assertFalse(chan.copy(introMessageId = "55").needsIntro)
+        assertFalse(chan.copy(canPost = false).needsIntro)
+        assertFalse(chan.copy(status = "left").needsIntro)
+        assertFalse(chan.copy(chatType = "supergroup").needsIntro)
+        // One postable channel is unambiguous; two need his word.
+        assertEquals(chan, BotTargetPolicy.publishTarget(listOf(chan), ""))
+        val other = chan.copy(chatId = "-1003", title = "ثانية", username = "other")
+        assertNull(BotTargetPolicy.publishTarget(listOf(chan, other), ""))
+        assertEquals(other, BotTargetPolicy.publishTarget(listOf(chan, other), "@other"))
+        assertEquals(chan, BotTargetPolicy.channelForDiscussion(listOf(chan), "-1002"))
+        // Registry codec survives process death; intro flag preserved.
+        val list = listOf(chan.copy(introMessageId = "55", lastPostId = "56"))
+        assertEquals(list, BotTargetPolicy.decode(BotTargetPolicy.encode(list)))
+        // Upsert never loses the intro flag on a membership refresh.
+        val refreshed = BotTargetPolicy.upsert(list,
+            chan.copy(status = "administrator", canPost = true))
+        assertEquals("55", refreshed.first().introMessageId)
+        assertTrue(OwnerCommandPolicy.introPost(0).contains("آرام أويال"))
+    }
+
+    @Test fun membershipAndCommentMetadataParsed() = runBlocking {
+        val t = BotTest.FakeTransport()
+        val b = TelegramBotClient(ctx = null, transport = t, tokenReady = { true },
+            loadOffset = { 0L }, saveOffset = {}, autoPoll = false)
+        b.start()
+        // Added as channel admin with post permission.
+        val member = JSONObject().put("update_id", 1).put("my_chat_member",
+            JSONObject()
+                .put("chat", JSONObject().put("id", -1001L).put("type", "channel")
+                    .put("title", "قناتي").put("username", "mychan"))
+                .put("new_chat_member", JSONObject()
+                    .put("status", "administrator").put("can_post_messages", true)))
+        assertTrue(b.processUpdate(member))
+        // A comment: reply to the auto-forwarded channel post.
+        val comment = JSONObject().put("update_id", 2).put("message",
+            JSONObject().put("message_id", 90L).put("date", 1_700_000_000L)
+                .put("text", "منشور رائع")
+                .put("from", JSONObject().put("first_name", "سارة"))
+                .put("chat", JSONObject().put("id", -1002L)
+                    .put("type", "supergroup").put("title", "نقاش"))
+                .put("reply_to_message", JSONObject()
+                    .put("message_id", 80L).put("is_automatic_forward", true)
+                    .put("sender_chat", JSONObject().put("id", -1001L)
+                        .put("type", "channel").put("title", "قناتي"))))
+        assertTrue(b.processUpdate(comment))
+        val msg = b.history("-1002").getOrThrow().first()
+        assertEquals("80", msg.replyToMessageId)
+        assertTrue(msg.replyToAutomaticForward)
+        assertEquals("-1001", msg.replyToSenderChatId)
+        b.stop()
+    }
+}

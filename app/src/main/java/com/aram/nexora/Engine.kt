@@ -212,6 +212,7 @@ object AgentEngine {
                         }
                     }
                     is ProtoEvent.MessageSent -> Unit
+                    is ProtoEvent.ChatMembership -> onChatMembership(ctx, client, event)
                 }
             }
         }
@@ -250,8 +251,22 @@ object AgentEngine {
             is TelegramBotClient -> bot.chatType(msg.chatId)
             else -> "private"
         }
-        if (!BackgroundPolicy.shouldAutoReplyPerson(
-                chatKind, msg.text, username, AppState.stopLatched.value)) return
+        // Channel posts and their auto-forward into the discussion
+        // group are recorded, never answered as conversation.
+        if (chatKind == "channel" || msg.isAutomaticForward) {
+            val channelId = if (chatKind == "channel") msg.chatId
+                else msg.senderChatId
+            BotTargetRegistry.load(ctx).firstOrNull { it.chatId == channelId }
+                ?.let { BotTargetRegistry.upsert(ctx, it.copy(lastPostId = msg.id)) }
+            return
+        }
+        val discussionChannel = BotTargetRegistry.channelForDiscussion(ctx, msg.chatId)
+        val isChannelComment = discussionChannel != null &&
+            (msg.replyToAutomaticForward ||
+                msg.replyToSenderChatId == discussionChannel.chatId)
+        if (!TelegramBotLimits.shouldAutoReply(
+                chatKind, msg.text, username, AppState.stopLatched.value,
+                replyToBot = msg.replyToBot, isChannelComment = isChannelComment)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
         // Owner only by آرام's own account name or a code-verified chat;
@@ -359,8 +374,14 @@ object AgentEngine {
                 "ممنوع تناديه آرام أو تفترضه آرام أو مطوّرك. نادِه باسمه فقط عند الحاجة."
         else " الطرف الثاني اسم حسابه ما بيه اسم عربي أو إنجليزي واضح، وهو مو آرام؛ " +
             "جاوبه مباشرة دون ذكر أي اسم، وممنوع تفترضه آرام."
+        // Proven owner controls Eren from the bot chat itself: links
+        // and explicit publish orders execute, not mere chat.
+        val ownerCommand = if (isOwner && identityReply == null)
+            OwnerCommandPolicy.parse(pending.text) else null
         var reply = if (identityReply != null) {
             identityReply
+        } else if (ownerCommand != null) {
+            executeOwnerCommand(ctx, bot, ownerCommand)
         } else if (pending.photoFileId.isNotBlank()) {
             // Real vision: download the actual image and let the brain
             // analyse it in this person's context. Never claim to have
@@ -415,7 +436,11 @@ object AgentEngine {
                 pending.messageId.toLongOrNull() ?: 0L) + "\n" + reply
         }
         (bot as? TelegramBotClient)?.sendTyping(pending.chatId)
-        val sent = bot.sendText(pending.chatId, reply)
+        // Group/comment answers land in the exact place: as a reply
+        // to that message/comment itself.
+        val sent = if (pending.chatKind != "private" && bot is TelegramBotClient)
+            bot.sendReply(pending.chatId, pending.messageId, reply)
+        else bot.sendText(pending.chatId, reply)
         if (sent.isFailure) {
             AppState.step(ctx, "فشل رد البوت على ${pending.senderName}: " +
                 "${sent.exceptionOrNull()?.message} — أعيد المحاولة بالخلفية.")
@@ -431,6 +456,159 @@ object AgentEngine {
         AppState.step(ctx, "رد البوت على ${chat?.title ?: pending.senderName} " +
             "— معرف الرسالة ${sent.getOrNull()}")
         return true
+    }
+
+    /**
+     * Owner orders from the bot chat, executed with Bot API evidence.
+     * Honest Telegram limits: a bot cannot join a group/channel by
+     * invite link like a personal account, and publishing needs
+     * admin post permission. Where آرام's one step is needed, it is
+     * named exactly and registration completes itself on
+     * my_chat_member proof — never claimed before.
+     */
+    private suspend fun executeOwnerCommand(
+        ctx: Context, bot: ChatProtocolClient, cmd: OwnerCommand,
+    ): String {
+        val bc = bot as? TelegramBotClient
+            ?: return "أوامر الگروبات والقنوات تشتغل بوضع البوت فقط."
+        return when (cmd) {
+            is OwnerCommand.ListTargets -> {
+                val list = BotTargetRegistry.load(ctx)
+                if (list.isEmpty()) "ما مسجل بأي گروب أو قناة بعد. ادزلي رابط وأسجل."
+                else list.joinToString("\n") { t ->
+                    "• ${t.title} (${if (t.isChannel) "قناة" else "گروب"}) — " +
+                        when {
+                            !t.present -> "مو موجود بيه"
+                            t.isChannel && t.canPost -> "مشرف وأگدر أنشر"
+                            t.isChannel -> "موجود بس بدون صلاحية نشر"
+                            else -> "موجود وأسولف بالمنشن أو الرد عليّ"
+                        }
+                }
+            }
+            is OwnerCommand.InviteLink -> {
+                BotTargetRegistry.addPendingInvite(ctx, cmd.fingerprint)
+                "هذا رابط دعوة خاص. البوت ما يگدر ينضم برابط دعوة مثل الحساب الشخصي، " +
+                    "هاي حدود تيليغرام. خطوة وحدة منك: ضيفني @${bc.identity?.username} " +
+                    "من مشرفي الگروب أو القناة، وأني أكتشف الإضافة بنفسي وأسجل وأشتغل فوراً."
+            }
+            is OwnerCommand.PublicLink -> {
+                val target = bc.resolvePublicChat(cmd.username).getOrElse {
+                    return "ما گدرت أوصل لـ@${cmd.username}: ${it.message}"
+                }
+                val (status, canPost) = bc.ownMembership(target.chatId).getOrElse {
+                    return "وصلت لـ${target.title} بس تعذر فحص عضويتي: ${it.message}"
+                }
+                val registered = target.copy(status = status, canPost = canPost)
+                BotTargetRegistry.upsert(ctx, registered)
+                if (!registered.present) {
+                    BotTargetRegistry.addPendingPublic(ctx, cmd.username)
+                    val kind = if (registered.isChannel) "القناة" else "الگروب"
+                    "عرفت $kind: ${target.title}. البوت ما ينضم وحده من الرابط، " +
+                        "هاي حدود تيليغرام. خطوة وحدة منك: ضيفني @${bc.identity?.username} " +
+                        if (registered.isChannel)
+                            "مشرفاً بالقناة بصلاحية نشر، وبمجموعة النقاش المرتبطة بيها حتى أشوف التعليقات وأجاوبها. أكتشف الإضافة بنفسي وأكمل."
+                        else
+                            "عضواً أو مشرفاً بالگروب. أكتشف الإضافة بنفسي وأبدأ أسولف من يذكرون اسمي أو يردون عليّ."
+                } else {
+                    BotTargetRegistry.clearPendingPublic(ctx, cmd.username)
+                    maybeIntroPost(ctx, bc, registered)
+                }
+            }
+            is OwnerCommand.Publish -> {
+                val list = BotTargetRegistry.load(ctx)
+                val target = BotTargetPolicy.publishTarget(list, cmd.hint)
+                    ?: return when {
+                        list.none { it.isChannel } ->
+                            "ما عندي قناة مسجلة أنشر بيها. ادزلي رابط القناة أولاً."
+                        list.none { it.isChannel && it.present && it.canPost } ->
+                            "القناة مسجلة بس ما عندي صلاحية نشر بيها. خلّيني مشرف بصلاحية نشر وأعيد المحاولة بأمرك."
+                        else -> "عندي أكثر من قناة أگدر أنشر بيها. حدد يا قناة: " +
+                            list.filter { it.isChannel && it.canPost }
+                                .joinToString("، ") { it.title }
+                    }
+                val id = bc.publish(target.chatId, cmd.text).getOrElse {
+                    return "فشل النشر بقناة ${target.title}: ${it.message}"
+                }
+                BotTargetRegistry.upsert(ctx, target.copy(lastPostId = id))
+                "نشرت بقناة ${target.title} — معرف المنشور $id. " +
+                    "ما أنشر غيره إلا بأمر صريح منك، وأبقى أجاوب التعليقات."
+            }
+        }
+    }
+
+    /** One intro post per channel, ever, with proven post permission. */
+    private suspend fun maybeIntroPost(
+        ctx: Context, bc: TelegramBotClient, target: BotTarget,
+    ): String {
+        val current = BotTargetRegistry.load(ctx)
+            .firstOrNull { it.chatId == target.chatId } ?: target
+        if (!current.isChannel) {
+            return "مسجل بگروب ${current.title}. أسولف طبيعي بس من يذكرون اسمي «ايرين» أو يردون على رسالتي."
+        }
+        if (!current.present) return "مسجل بقناة ${current.title} بس مو موجود بيها بعد."
+        if (!current.canPost) {
+            return "موجود بقناة ${current.title} بس بدون صلاحية نشر. " +
+                "فعّل لي صلاحية النشر كمشرف، وأنشر منشور التعريف بنفسي."
+        }
+        if (current.introMessageId.isNotBlank()) {
+            return "مسجل بقناة ${current.title} ومنشور التعريف منشور قبل. " +
+                "ما أنشر أكثر إلا بأمر صريح منك، وأجاوب التعليقات."
+        }
+        // Resolve the linked discussion group so comments are answered
+        // in the right place.
+        val linked = if (current.linkedChatId.isBlank() &&
+            current.username.isNotBlank())
+            bc.resolvePublicChat(current.username).getOrNull()?.linkedChatId.orEmpty()
+        else current.linkedChatId
+        val withLinked = current.copy(linkedChatId = linked)
+        val id = bc.publish(withLinked.chatId,
+            OwnerCommandPolicy.introPost(withLinked.chatId.toLongOrNull() ?: 0L))
+            .getOrElse {
+                BotTargetRegistry.upsert(ctx, withLinked)
+                return "تعذر نشر التعريف بقناة ${current.title}: ${it.message}"
+            }
+        BotTargetRegistry.upsert(ctx, withLinked.copy(
+            introMessageId = id, lastPostId = id))
+        return "نشرت منشور التعريف بقناة ${current.title} — معرف المنشور $id. " +
+            "منشور واحد فقط، وما أنشر غيره إلا بأمرك الصريح. " +
+            if (linked.isNotBlank())
+                "مجموعة النقاش مرتبطة، أجاوب التعليقات بمكانها الصحيح."
+            else
+                "حتى أجاوب التعليقات: اربط مجموعة نقاش بالقناة وضيفني بيها مشرفاً."
+    }
+
+    /** my_chat_member proof: register, complete pending, intro once,
+     *  and tell the proven owner in his private bot chat. */
+    private fun onChatMembership(
+        ctx: Context, client: ChatProtocolClient, event: ProtoEvent.ChatMembership,
+    ) {
+        if (SecretStore.telegramMode(ctx) != TelegramMode.BOT) return
+        scope.launch {
+            val bc = client as? TelegramBotClient ?: return@launch
+            val prev = BotTargetRegistry.load(ctx)
+                .firstOrNull { it.chatId == event.chat.id }
+            val target = BotTarget(
+                chatId = event.chat.id, title = event.chat.title,
+                username = event.chat.username, chatType = event.chatType,
+                status = event.status, canPost = event.canPost,
+                linkedChatId = prev?.linkedChatId.orEmpty(),
+                introMessageId = prev?.introMessageId.orEmpty(),
+                lastPostId = prev?.lastPostId.orEmpty(),
+            )
+            BotTargetRegistry.upsert(ctx, target)
+            if (event.chat.username.isNotBlank())
+                BotTargetRegistry.clearPendingPublic(ctx, event.chat.username)
+            val hadPendingInvite = BotTargetRegistry.pendingInvites(ctx).isNotEmpty()
+            if (target.present && hadPendingInvite)
+                BotTargetRegistry.clearPendingInvites(ctx)
+            if (!target.present) return@launch
+            val note = maybeIntroPost(ctx, bc, target)
+            AppState.step(ctx, note)
+            // Confirm to the proven owner chat(s) only.
+            SecretStore.verifiedOwnerChatIds(ctx).forEach { ownerChat ->
+                runCatching { bc.sendText(ownerChat, note) }
+            }
+        }
     }
 
     /** Re-drain every owed reply (service heartbeat / process restart). */

@@ -160,6 +160,7 @@ object SecretStore {
     }
     fun isVerifiedOwnerChat(ctx: Context, chatId: String): Boolean =
         chatId in verifiedOwnerChats(ctx)
+    fun verifiedOwnerChatIds(ctx: Context): Set<String> = verifiedOwnerChats(ctx)
     fun claimBotOwnerNamed(ctx: Context, chatId: String, senderName: String): Boolean =
         IdentityPolicy.isOwnerAccountName(senderName) ||
             isVerifiedOwnerChat(ctx, chatId)
@@ -1025,4 +1026,39 @@ object AppState {
     fun historyText(limit: Int = 16): String =
         messages.value.filter { !it.isStep }.takeLast(limit)
             .joinToString("\n") { (if (it.fromUser) "المستخدم: " else "الوكيل: ") + it.text }
+}
+
+/**
+ * Persisted registry of groups/channels the bot works in, plus
+ * pending registrations آرام ordered by link. A bot cannot join by
+ * invite link (Telegram limit): pending entries complete themselves
+ * when my_chat_member proves he was added — never claimed before.
+ */
+object BotTargetRegistry {
+    @Synchronized fun load(ctx: Context): List<BotTarget> =
+        BotTargetPolicy.decode(SecretStore.get(ctx, "telegram_bot_targets"))
+    @Synchronized fun upsert(ctx: Context, t: BotTarget): List<BotTarget> {
+        val next = BotTargetPolicy.upsert(load(ctx), t)
+        SecretStore.put(ctx, "telegram_bot_targets", BotTargetPolicy.encode(next))
+        return next
+    }
+    @Synchronized fun pendingPublic(ctx: Context): Set<String> =
+        SecretStore.get(ctx, "telegram_bot_pending_public")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    @Synchronized fun addPendingPublic(ctx: Context, username: String) =
+        SecretStore.put(ctx, "telegram_bot_pending_public",
+            (pendingPublic(ctx) + username.lowercase()).joinToString(","))
+    @Synchronized fun clearPendingPublic(ctx: Context, username: String) =
+        SecretStore.put(ctx, "telegram_bot_pending_public",
+            (pendingPublic(ctx) - username.lowercase()).joinToString(","))
+    @Synchronized fun pendingInvites(ctx: Context): Set<String> =
+        SecretStore.get(ctx, "telegram_bot_pending_invites")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    @Synchronized fun addPendingInvite(ctx: Context, fingerprint: String) =
+        SecretStore.put(ctx, "telegram_bot_pending_invites",
+            (pendingInvites(ctx) + fingerprint).joinToString(","))
+    @Synchronized fun clearPendingInvites(ctx: Context) =
+        SecretStore.put(ctx, "telegram_bot_pending_invites", "")
+    fun channelForDiscussion(ctx: Context, discussionChatId: String): BotTarget? =
+        BotTargetPolicy.channelForDiscussion(load(ctx), discussionChatId)
 }

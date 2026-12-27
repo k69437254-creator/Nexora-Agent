@@ -229,6 +229,89 @@ class TelegramBotClient(
                     .put("type", "emoji").put("emoji", emoji))))
         }
     }
+    /** Resolve a public @username to its real chat (getChat). */
+    suspend fun resolvePublicChat(username: String): Result<BotTarget> = try {
+        val r = transport.call("getChat", JSONObject()
+            .put("chat_id", "@" + username.removePrefix("@"))).getJSONObject("result")
+        Result.success(BotTarget(
+            chatId = r.optLong("id").toString(),
+            title = chatTitle(r),
+            username = r.optString("username"),
+            chatType = r.optString("type", "group"),
+            linkedChatId = r.optLong("linked_chat_id").takeIf { it != 0L }
+                ?.toString().orEmpty(),
+        ))
+    } catch (e: BotApiException) {
+        Result.failure(IllegalStateException(botErrorText(e)))
+    } catch (e: Exception) {
+        Result.failure(IllegalStateException("تعذر الوصول للرابط: ${e.message}"))
+    }
+
+    /** The bot's own membership/permissions in a chat (getChatMember). */
+    suspend fun ownMembership(chatId: String): Result<Pair<String, Boolean>> {
+        val me = identity ?: return Result.failure(
+            IllegalStateException("البوت غير متصل بعد."))
+        return try {
+            val r = transport.call("getChatMember", JSONObject()
+                .put("chat_id", chatId.toLongOrNull() ?: chatId)
+                .put("user_id", me.id)).getJSONObject("result")
+            val status = r.optString("status")
+            // Channels: administrator posts unless can_post_messages
+            // is explicitly false. Groups: member can talk.
+            val canPost = status == "administrator" &&
+                (!r.has("can_post_messages") || r.optBoolean("can_post_messages"))
+            Result.success(status to canPost)
+        } catch (e: BotApiException) {
+            // Not a member: Telegram answers 400/403 — that is proof
+            // of absence, reported as such, never as joined.
+            if (e.code == 400 || e.code == 403) Result.success("left" to false)
+            else Result.failure(IllegalStateException(botErrorText(e)))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("تعذر فحص العضوية: ${e.message}"))
+        }
+    }
+
+    /** Publish to a channel/group; evidence is the real message_id. */
+    suspend fun publish(chatId: String, text: String): Result<String> = try {
+        val result = transport.call("sendMessage", JSONObject()
+            .put("chat_id", chatId.toLongOrNull() ?: chatId)
+            .put("text", text)).getJSONObject("result")
+        val messageId = result.optLong("message_id").toString()
+        storeMessage(ProtoMessage(messageId, chatId, true, text,
+            result.optLong("date") * 1000L, identity?.name.orEmpty()))
+        bus.emit(ProtoEvent.MessageSent(chatId, messageId, System.currentTimeMillis()))
+        Result.success(messageId)
+    } catch (e: BotApiException) {
+        Result.failure(IllegalStateException(
+            if (e.code == 403)
+                "تيليغرام رفض النشر: البوت مو مشرف بصلاحية نشر هناك."
+            else botErrorText(e)))
+    } catch (e: Exception) {
+        Result.failure(IllegalStateException("فشل النشر: ${e.message}"))
+    }
+
+    /** Reply in the exact place: to that comment/message itself. */
+    suspend fun sendReply(chatId: String, replyToMessageId: String,
+                          text: String): Result<String> = try {
+        val result = transport.call("sendMessage", JSONObject()
+            .put("chat_id", chatId.toLongOrNull() ?: chatId)
+            .put("text", text)
+            .put("reply_parameters", JSONObject()
+                .put("message_id", replyToMessageId.toLongOrNull() ?: 0L)
+                .put("allow_sending_without_reply", true)))
+            .getJSONObject("result")
+        val messageId = result.optLong("message_id").toString()
+        storeMessage(ProtoMessage(messageId, chatId, true, text,
+            result.optLong("date") * 1000L, identity?.name.orEmpty(),
+            replyToMessageId = replyToMessageId))
+        bus.emit(ProtoEvent.MessageSent(chatId, messageId, System.currentTimeMillis()))
+        Result.success(messageId)
+    } catch (e: BotApiException) {
+        Result.failure(IllegalStateException(botErrorText(e)))
+    } catch (e: Exception) {
+        Result.failure(IllegalStateException("فشل الرد: ${e.message}"))
+    }
+
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
     fun currentOffset(): Long = offset
 
@@ -448,11 +531,21 @@ class TelegramBotClient(
         val member = update.optJSONObject("my_chat_member")
         if (member != null) {
             val chat = member.optJSONObject("chat") ?: return true
-            val status = member.optJSONObject("new_chat_member")?.optString("status").orEmpty()
+            val nm = member.optJSONObject("new_chat_member")
+            val status = nm?.optString("status").orEmpty()
+            val canPost = status == "administrator" &&
+                (nm?.has("can_post_messages") != true ||
+                    nm.optBoolean("can_post_messages"))
             if (status == "member" || status == "administrator") {
                 rememberChat(chat, "")
-                bus.emit(ProtoEvent.Step("أُضيف البوت إلى ${chatTitle(chat)} — أگدر أشتغل هناك."))
             }
+            // Registration/intro/owner confirmation live in Engine;
+            // this event is the Telegram proof of being added.
+            bus.emit(ProtoEvent.ChatMembership(
+                ProtoChat(chat.optLong("id").toString(), chatTitle(chat),
+                    chat.optString("username"),
+                    chat.optString("type") == "private"),
+                chat.optString("type", "group"), status, canPost))
             return true
         }
         val msg = update.optJSONObject("message") ?: update.optJSONObject("channel_post")
@@ -467,6 +560,9 @@ class TelegramBotClient(
             from?.optString("last_name").orEmpty())
             .filter { it.isNotBlank() }.joinToString(" ")
             .ifBlank { chatTitle(chat) }
+        val replyTo = msg.optJSONObject("reply_to_message")
+        val senderChat = msg.optJSONObject("sender_chat")
+        val replySenderChat = replyTo?.optJSONObject("sender_chat")
         val proto = ProtoMessage(
             id = msg.optLong("message_id").toString(),
             chatId = chat.optLong("id").toString(),
@@ -475,6 +571,14 @@ class TelegramBotClient(
             atMs = msg.optLong("date") * 1000L,
             senderName = sender,
             photoFileId = photoFileId,
+            replyToMessageId = replyTo?.optLong("message_id")?.toString().orEmpty(),
+            replyToBot = replyTo?.optJSONObject("from")?.optLong("id") != null &&
+                replyTo.optJSONObject("from")?.optLong("id") == identity?.id,
+            senderChatId = senderChat?.optLong("id")?.toString().orEmpty(),
+            senderChatType = senderChat?.optString("type").orEmpty(),
+            isAutomaticForward = msg.optBoolean("is_automatic_forward"),
+            replyToSenderChatId = replySenderChat?.optLong("id")?.toString().orEmpty(),
+            replyToAutomaticForward = replyTo?.optBoolean("is_automatic_forward") == true,
         )
         rememberChat(chat, proto.text)
         storeMessage(proto)

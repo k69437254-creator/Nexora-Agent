@@ -48,6 +48,14 @@ data class ProtoMessage(
     val senderName: String = "",
     /** Telegram photo file_id when the message carries an image. */
     val photoFileId: String = "",
+    /** Group/channel metadata (Bot API): reply target, sender chat. */
+    val replyToMessageId: String = "",
+    val replyToBot: Boolean = false,
+    val senderChatId: String = "",
+    val senderChatType: String = "",
+    val isAutomaticForward: Boolean = false,
+    val replyToSenderChatId: String = "",
+    val replyToAutomaticForward: Boolean = false,
 )
 
 sealed interface ProtoEvent {
@@ -55,6 +63,9 @@ sealed interface ProtoEvent {
     data class MessageArrived(val message: ProtoMessage) : ProtoEvent
     data class MessageSent(val chatId: String, val messageId: String, val atMs: Long) : ProtoEvent
     data class Step(val text: String) : ProtoEvent
+    /** Bot was added/promoted/removed in a group or channel. */
+    data class ChatMembership(val chat: ProtoChat, val chatType: String,
+                              val status: String, val canPost: Boolean) : ProtoEvent
 }
 
 /** One background chat protocol (Telegram TDLib, WhatsApp linked device). */

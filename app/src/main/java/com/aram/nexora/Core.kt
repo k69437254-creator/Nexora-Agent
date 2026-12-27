@@ -685,11 +685,28 @@ object TelegramBotLimits {
             "والمتصل يثبت فقط بنجاح Bot API فعلي بتوكنك."
     /** Settings shows this one professional line only — no tutorial. */
     const val PROFESSIONAL_DESCRIPTION = "هوية إيرين الرسمية داخل Telegram."
-    fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean {
+    fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean =
+        shouldAutoReply(chatType, text, botUsername, stopped,
+            replyToBot = false, isChannelComment = false)
+
+    /**
+     * Private: answer everyone. Group: talk naturally ONLY when his
+     * name «ايرين»/Eren/@username is mentioned or someone replies to
+     * his message (آرام 2026-12-27). Channel posts themselves are
+     * never answered; comments on them (in the linked discussion
+     * group) always are.
+     */
+    fun shouldAutoReply(chatType: String, text: String, botUsername: String,
+                        stopped: Boolean, replyToBot: Boolean,
+                        isChannelComment: Boolean): Boolean {
         if (stopped || text.isBlank()) return false
-        if (chatType == "private") return true
-        if (botUsername.isBlank()) return false
-        return text.contains("@$botUsername", ignoreCase = true)
+        return when (chatType) {
+            "private" -> true
+            "channel" -> false
+            "group", "supergroup" -> isChannelComment || replyToBot ||
+                GroupPolicy.mentionsEren(text, botUsername)
+            else -> false
+        }
     }
 }
 
@@ -1079,6 +1096,176 @@ object OwnerFactsPolicy {
             .any { t.contains(ContractGuard.normalize(it)) }
     }
 }
+
+
+/** Group talk gate: mention of his name or a reply to his message. */
+object GroupPolicy {
+    fun mentionsEren(text: String, botUsername: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        if (botUsername.isNotBlank() &&
+            text.contains("@$botUsername", ignoreCase = true)) return true
+        return Regex("(^|[^\\p{L}])(ايرين|إيرين|eren)([^\\p{L}]|$)",
+            RegexOption.IGNORE_CASE).containsMatchIn(q)
+    }
+}
+
+/** One group/channel the bot is registered in (persisted registry). */
+data class BotTarget(
+    val chatId: String,
+    val title: String,
+    val username: String = "",
+    val chatType: String = "group", // channel | group | supergroup
+    val status: String = "",        // member | administrator | left | kicked
+    val canPost: Boolean = false,
+    val linkedChatId: String = "",  // channel -> discussion group id
+    val introMessageId: String = "",// one intro post only, ever
+    val lastPostId: String = "",
+) {
+    val isChannel: Boolean get() = chatType == "channel"
+    val present: Boolean get() = status == "member" || status == "administrator"
+    /** Intro post: exactly once, only with proven post permission. */
+    val needsIntro: Boolean get() = isChannel && present && canPost &&
+        introMessageId.isBlank()
+}
+
+/** Pure registry decisions + lossless codec (unit-tested). */
+object BotTargetPolicy {
+    fun upsert(list: List<BotTarget>, t: BotTarget): List<BotTarget> {
+        val prev = list.firstOrNull { it.chatId == t.chatId }
+        val merged = t.copy(
+            title = t.title.ifBlank { prev?.title.orEmpty() },
+            username = t.username.ifBlank { prev?.username.orEmpty() },
+            linkedChatId = t.linkedChatId.ifBlank { prev?.linkedChatId.orEmpty() },
+            introMessageId = t.introMessageId.ifBlank { prev?.introMessageId.orEmpty() },
+            lastPostId = t.lastPostId.ifBlank { prev?.lastPostId.orEmpty() },
+        )
+        return list.filterNot { it.chatId == t.chatId } + merged
+    }
+
+    /** Channel a publish order targets: explicit @name/title wins;
+     *  one postable channel is unambiguous; several need آرام's word. */
+    fun publishTarget(list: List<BotTarget>, hint: String): BotTarget? {
+        val postable = list.filter { it.isChannel && it.present && it.canPost }
+        val h = hint.trim().removePrefix("@")
+        if (h.isNotBlank()) {
+            postable.firstOrNull {
+                ContractGuard.normalize(it.username) == ContractGuard.normalize(h) ||
+                    ContractGuard.normalize(it.title) == ContractGuard.normalize(h)
+            }?.let { return it }
+        }
+        return postable.singleOrNull()
+    }
+
+    fun channelForDiscussion(list: List<BotTarget>, discussionChatId: String): BotTarget? =
+        list.firstOrNull { it.isChannel && it.linkedChatId == discussionChatId }
+
+    fun encode(list: List<BotTarget>): String = list.joinToString("\n") { t ->
+        listOf(t.chatId, t.title, t.username, t.chatType, t.status,
+            t.canPost.toString(), t.linkedChatId, t.introMessageId, t.lastPostId)
+            .joinToString("\t") { it.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+    }
+
+    fun decode(raw: String): List<BotTarget> =
+        raw.lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+            val p = line.split("\t").map {
+                it.replace("\\t", "\t").replace("\\n", "\n").replace("\\\\", "\\")
+            }
+            if (p.size < 9) null else BotTarget(p[0], p[1], p[2], p[3], p[4],
+                p[5].toBoolean(), p[6], p[7], p[8])
+        }.toList()
+}
+
+/**
+ * Owner control from inside the bot chat (آرام 2026-12-27): after the
+ * secret code proves him, his private bot chat executes orders —
+ * group/channel links, explicit publish orders — not mere chat.
+ * Pure parsing; execution needs Bot API evidence in Engine.
+ */
+sealed interface OwnerCommand {
+    /** Public t.me/<username> link (group or channel). */
+    data class PublicLink(val username: String) : OwnerCommand
+    /** Private invite link t.me/+hash — a bot cannot join by it. */
+    data class InviteLink(val fingerprint: String) : OwnerCommand
+    /** Explicit publish order; text is exactly what آرام dictated. */
+    data class Publish(val hint: String, val text: String) : OwnerCommand
+    /** Ask what groups/channels he is registered in. */
+    object ListTargets : OwnerCommand
+}
+
+object OwnerCommandPolicy {
+    private val publicLink = Regex(
+        "(?:https?://)?(?:t\\.me|telegram\\.me)/([A-Za-z][A-Za-z0-9_]{3,31})(?:/\\d+)?",
+        RegexOption.IGNORE_CASE)
+    private val inviteLink = Regex(
+        "(?:https?://)?(?:t\\.me|telegram\\.me)/(?:\\+|joinchat/)([A-Za-z0-9_-]{8,})",
+        RegexOption.IGNORE_CASE)
+
+    fun parse(text: String): OwnerCommand? {
+        val raw = text.trim()
+        inviteLink.find(raw)?.let { m ->
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(m.groupValues[1].toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            return OwnerCommand.InviteLink(digest.take(16))
+        }
+        publicLink.find(raw)?.let { m ->
+            val name = m.groupValues[1]
+            // A bare link, or a link with join/subscribe intent, is an
+            // order to register there — never ordinary chat.
+            val q = ContractGuard.normalize(raw)
+            val intent = listOf("انضم", "اشترك", "ادخل", "ضيف", "اضف", "روح",
+                "join", "subscribe").any { it in q }
+            if (intent || raw.replace(m.value, "").trim().length <= 3)
+                return OwnerCommand.PublicLink(name)
+        }
+        val q = ContractGuard.normalize(raw)
+        if (listOf("شنو الگروبات", "شنو الكروبات", "شنو القنوات", "وين انت موجود",
+                "وين مشترك", "قائمه القنوات", "قائمه الگروبات").any {
+                q.contains(ContractGuard.normalize(it)) })
+            return OwnerCommand.ListTargets
+        return parsePublish(raw)
+    }
+
+    /**
+     * Publish ONLY on آرام's explicit order with his dictated text:
+     * «انشر: …», «انشر هذا المنشور …», «انشر بقناة @x: …»,
+     * «انشر كذا كذا» class. Mention/negation/question never publish.
+     */
+    fun parsePublish(raw: String): OwnerCommand.Publish? {
+        val q = ContractGuard.normalize(raw)
+        if (!q.startsWith("انشر") && !q.startsWith("أنشر") &&
+            !q.contains(" انشر ") && !q.contains(" أنشر ")) return null
+        if (listOf("لا تنشر", "ما تنشر", "مو تنشر", "تنشر؟", "نشرت",
+                "ليش نشرت").any { q.contains(ContractGuard.normalize(it)) }) return null
+        var rest = raw.replace(Regex("(?i)^.*?انشر\\s*"), "").trim()
+        var hint = ""
+        // «بقناة @name» / «في قناة الاسم» target hint.
+        val hintMatch = Regex("(?:بقناه|بقناة|في قناه|في قناة|على قناه|على قناة)\\s+(@?[\\p{L}0-9_ ]{2,40}?)(?:[:：]|$|\\s{2})")
+            .find(rest)
+        if (hintMatch != null) {
+            hint = hintMatch.groupValues[1].trim()
+            rest = rest.removeRange(hintMatch.range).trim()
+        }
+        rest = rest.removePrefix("هذا المنشور").removePrefix("المنشور التالي")
+            .removePrefix("التالي").trim().removePrefix(":").removePrefix("：").trim()
+        if (rest.length < 2) return null
+        return OwnerCommand.Publish(hint, rest)
+    }
+
+    /** The one intro post text: who he is and who developed him. */
+    fun introPost(seed: Long): String {
+        val options = listOf(
+            "أني إيرين، مساعد آرام أويال الشخصي، وهو اللي طوّرني. " +
+                "أجاوب على تعليقاتكم هنا، واللي يريدني يذكر اسمي.",
+            "إيرين وياكم. مساعد آرام أويال الشخصي، وهو مطوّري وصاحب أمري. " +
+                "علّقوا وأجاوبكم بنفسي.",
+            "أني إيرين. طوّرني آرام أويال وأني مساعده الشخصي. " +
+                "تعليقاتكم توصلني وأرد عليها هنا.",
+        )
+        return options[(((seed % options.size) + options.size) % options.size).toInt()]
+    }
+}
+
 
 /** Lossless line codec for persisted contract/pending state (pure). */
 object StateCodec {
