@@ -47,7 +47,7 @@ interface BotTransport {
         throw BotApiException(400, "إرسال الصور غير متاح بهذا الناقل.")
     /** Downloads one received photo by file_id (real bytes, capped). */
     suspend fun downloadFile(fileId: String): ByteArray =
-        throw BotApiException(400, "تنزيل الصور غير متاح بهذا الناقل.")
+        throw BotApiException(400, "تنزيل الوسائط غير متاح بهذا الناقل.")
 }
 
 /** Legacy Bot API HTTPS transport, kept only for unit tests. Production
@@ -124,24 +124,28 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
         val info = call("getFile", JSONObject().put("file_id", fileId))
             .getJSONObject("result")
         val path = info.optString("file_path")
-        if (path.isBlank()) throw BotApiException(404, "الصورة غير موجودة عند تيليغرام.")
+        if (path.isBlank()) throw BotApiException(404, "الوسائط غير موجودة عند تيليغرام.")
         return withContext(Dispatchers.IO) {
             val token = SecretStore.botToken(ctx)
             val url = URL("https://api.telegram.org/file/bot$token/$path")
             val proxy = botProxy(ctx)
             val conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection())
                 as HttpURLConnection
-            conn.connectTimeout = 15_000; conn.readTimeout = 60_000
+            // Media over Tor can be slow: generous but bounded
+            // timeouts, and the caller retries with backoff instead
+            // of hanging the chat (آرام live 2026-12-27).
+            conn.connectTimeout = 20_000; conn.readTimeout = 90_000
             if (conn.responseCode !in 200..299)
-                throw BotApiException(conn.responseCode, "فشل تنزيل الصورة.")
+                throw BotApiException(conn.responseCode,
+                    "فشل تنزيل الوسائط (HTTP ${conn.responseCode}).")
             conn.inputStream.use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val n = input.read(buf); if (n < 0) break
                     out.write(buf, 0, n)
-                    if (out.size() > 4 * 1024 * 1024)
-                        throw BotApiException(413, "الصورة أكبر من حد التحليل.")
+                    if (out.size() > MediaPolicy.MAX_VOICE_BYTES)
+                        throw BotApiException(413, "الوسائط أكبر من الحد المسموح للتحليل.")
                 }
                 out.toByteArray()
             }
@@ -598,8 +602,14 @@ class TelegramBotClient(
         val chat = msg.optJSONObject("chat") ?: return true
         val text = msg.optString("text").ifBlank { msg.optString("caption") }
         val photoSizes = msg.optJSONArray("photo")
-        val photoFileId = if (photoSizes != null && photoSizes.length() > 0)
-            photoSizes.getJSONObject(photoSizes.length() - 1).optString("file_id") else ""
+        val photoFileId = if (photoSizes != null && photoSizes.length() > 0) {
+            var chosen = photoSizes.getJSONObject(photoSizes.length() - 1)
+            for (i in 0 until photoSizes.length()) {
+                val o = photoSizes.getJSONObject(i)
+                if (o.optInt("width") in 640..1280) chosen = o
+            }
+            chosen.optString("file_id")
+        } else ""
         val voiceFileId = (msg.optJSONObject("voice")
             ?: msg.optJSONObject("audio"))?.optString("file_id").orEmpty()
         val from = msg.optJSONObject("from")
@@ -632,6 +642,9 @@ class TelegramBotClient(
             replyToAutomaticForward = replyTo?.optBoolean("is_automatic_forward") == true,
             senderId = from?.optLong("id")?.takeIf { it != 0L }?.toString().orEmpty(),
             voiceFileId = voiceFileId,
+            senderUsername = from?.optString("username").orEmpty(),
+            replyToSenderUsername = replyTo?.optJSONObject("from")
+                ?.optString("username").orEmpty(),
         )
         rememberChat(chat, proto.text)
         storeMessage(proto)
@@ -694,7 +707,9 @@ class TelegramBotClient(
                 val arr = JSONArray()
                 list.takeLast(100).forEach { m ->
                     arr.put(JSONObject().put("id", m.id).put("out", m.outgoing)
-                        .put("text", m.text).put("at", m.atMs).put("sender", m.senderName))
+                        .put("text", m.text).put("at", m.atMs).put("sender", m.senderName)
+                        .put("username", m.senderUsername)
+                        .put("photo", m.photoFileId).put("voice", m.voiceFileId))
                 }
                 msgs.put(chatId, arr)
             }
@@ -724,7 +739,10 @@ class TelegramBotClient(
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     list += ProtoMessage(o.optString("id"), chatId, o.optBoolean("out"),
-                        o.optString("text"), o.optLong("at"), o.optString("sender"))
+                        o.optString("text"), o.optLong("at"), o.optString("sender"),
+                        photoFileId = o.optString("photo"),
+                        voiceFileId = o.optString("voice"),
+                        senderUsername = o.optString("username"))
                 }
                 messagesByChat[chatId] = list
             }
@@ -773,6 +791,31 @@ class TelegramBotClient(
                 if (e.code == 403) TelegramBotLimits.NOT_STARTED else botErrorText(e)))
         } catch (e: Exception) {
             Result.failure(IllegalStateException("فشل إرسال البوت: ${e.message}"))
+        }
+    }
+
+    /**
+     * Proactive initiation (آرام 2026-12-27): only ever called for a
+     * private chat in the started registry (the person pressed Start
+     * and wrote before). Telegram still refuses strangers/blockers
+     * with 403, reported honestly as NOT_STARTED.
+     */
+    suspend fun sendProactive(chatId: String, text: String): Result<String> {
+        return try {
+            val result = transport.call("sendMessage", JSONObject()
+                .put("chat_id", chatId.toLongOrNull() ?: chatId)
+                .put("text", text)).getJSONObject("result")
+            val messageId = result.optLong("message_id").toString()
+            val proto = ProtoMessage(messageId, chatId, true, text,
+                result.optLong("date") * 1000L, identity?.name.orEmpty())
+            storeMessage(proto)
+            bus.emit(ProtoEvent.MessageSent(chatId, messageId, proto.atMs))
+            Result.success(messageId)
+        } catch (e: BotApiException) {
+            Result.failure(IllegalStateException(
+                if (e.code == 403) TelegramBotLimits.NOT_STARTED else botErrorText(e)))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("فشل إرسال المبادرة: ${e.message}"))
         }
     }
 

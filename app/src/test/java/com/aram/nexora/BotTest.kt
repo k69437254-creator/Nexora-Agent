@@ -544,3 +544,188 @@ class BacklogFatimaTest {
         assertFalse(FatimaPolicy.isProvoking("شلونك اليوم"))
     }
 }
+
+/**
+ * 2.8.0 regressions (آرام live 2026-12-27 06:24–06:32): photo/voice
+ * failure wedged the chat, real accounts are proven by username
+ * (@angelfof / @RO_GY) not display name, proactive initiation is a
+ * 60% daily chance without spam, daily memory keeps corrections.
+ */
+class MediaIdentityProactiveTest {
+    @Test fun realAccountsProvenByUsernameOnly() {
+        assertTrue(RealAccounts.isAram("RO_GY"))
+        assertTrue(RealAccounts.isAram("@ro_gy"))
+        assertTrue(RealAccounts.isFatima("angelfof"))
+        assertTrue(RealAccounts.isFatima("@AngelFof"))
+        // A copied display name / different username proves nothing.
+        assertFalse(RealAccounts.isAram("aram_aoyal"))
+        assertFalse(RealAccounts.isFatima("fatima"))
+        assertFalse(RealAccounts.isAram(""))
+        assertFalse(RealAccounts.isFatima(""))
+    }
+
+    @Test fun senderUsernameParsedFromBotApiUpdate() = runBlocking {
+        val t = BotTest.FakeTransport()
+        var offset = 0L
+        val b = TelegramBotClient(ctx = null, transport = t,
+            tokenReady = { true }, loadOffset = { offset },
+            saveOffset = { offset = it }, autoPoll = false)
+        b.start()
+        val upd = JSONObject().put("update_id", 1L).put("message", JSONObject()
+            .put("message_id", 11L).put("date", 1_700_000_000L)
+            .put("text", "هاي شنو بالصورة؟")
+            .put("from", JSONObject().put("id", 42L)
+                .put("first_name", "Nex").put("username", "RO_GY"))
+            .put("chat", JSONObject().put("id", 42L).put("type", "private")
+                .put("first_name", "Nex").put("username", "RO_GY"))
+            .put("photo", JSONArray()
+                .put(JSONObject().put("file_id", "small").put("width", 90))
+                .put(JSONObject().put("file_id", "mid").put("width", 800))
+                .put(JSONObject().put("file_id", "huge").put("width", 2560))))
+        assertTrue(b.processUpdate(upd))
+        val msg = b.history("42").getOrThrow().first()
+        assertEquals("RO_GY", msg.senderUsername)
+        // Analysable size chosen, not the huge original over Tor.
+        assertEquals("mid", msg.photoFileId)
+        b.stop()
+    }
+
+    @Test fun mediaMimeSniffedFromBytes() {
+        assertEquals("image/jpeg", MediaPolicy.sniffImageMime(
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0)))
+        assertEquals("image/png", MediaPolicy.sniffImageMime(
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0, 0, 0, 0)))
+        assertEquals("image/webp", MediaPolicy.sniffImageMime(
+            "RIFFxxxxWEBP".toByteArray()))
+        assertNull(MediaPolicy.sniffImageMime("not an image".toByteArray()))
+        assertEquals("audio/ogg", MediaPolicy.sniffAudioMime(
+            "OggSxxxx".toByteArray()))
+        assertEquals("audio/mpeg", MediaPolicy.sniffAudioMime(
+            "ID3xxxx".toByteArray()))
+        assertNull(MediaPolicy.sniffAudioMime(byteArrayOf(1, 2, 3)))
+    }
+
+    @Test fun textOnlyBrainNeverGetsMedia() {
+        assertFalse(MediaPolicy.brainSupports(
+            "Azure DeepSeek", "DeepSeek-V4-Pro", "image/jpeg"))
+        assertFalse(MediaPolicy.brainSupports(
+            "DeepSeek", "deepseek-chat", "audio/ogg"))
+        assertTrue(MediaPolicy.brainSupports(
+            "Google Gemini", "gemini-3.6-flash", "image/jpeg"))
+        assertTrue(MediaPolicy.brainSupports(
+            "Google Gemini", "gemini-3.6-flash", "audio/ogg"))
+        assertTrue(MediaPolicy.brainSupports(
+            "Anthropic Claude", "claude-sonnet", "image/png"))
+        assertFalse(MediaPolicy.brainSupports(
+            "Anthropic Claude", "claude-sonnet", "audio/ogg"))
+        assertTrue(MediaPolicy.isPermanent(
+            "Azure DeepSeek عقل نصي فقط ولا يدعم الصور"))
+        assertFalse(MediaPolicy.isPermanent("فشل تنزيل الوسائط (HTTP 502)."))
+    }
+
+    @Test fun failingMediaNeverWedgesLaterMessages() {
+        // آرام's exact sequence: photo + «هاي شنو بالصورة؟» then «اكلك».
+        val photo = PendingBotReply("42", "1", "Nex", "هاي شنو بالصورة؟",
+            atMs = 1000, photoFileId = "p1", senderUsername = "RO_GY")
+        val later = PendingBotReply("42", "2", "Nex", "اكلك",
+            atMs = 2000, senderUsername = "RO_GY")
+        // Attempt 1 failed: photo is future-dated, «اكلك» is due now.
+        val retrying = photo.copy(attempts = 1,
+            nextRetryAtMs = System.currentTimeMillis() + 60_000)
+        val queued = listOf(retrying, later)
+        val due = queued.filter {
+            it.nextRetryAtMs <= System.currentTimeMillis() }
+        assertEquals(listOf("2"), due.map { it.messageId })
+        // Attempts are bounded and backoff grows.
+        assertEquals(3, MediaPolicy.MAX_ATTEMPTS)
+        assertTrue(MediaPolicy.backoffMs(1) > MediaPolicy.backoffMs(0))
+        // Honest failure never claims sight/hearing.
+        val honest = MediaPolicy.honestFailure(false, "HTTP 502")
+        assertTrue(honest.contains("ما گدرت أشوف"))
+        assertTrue(MediaPolicy.honestFailure(true, "x")
+            .contains("ما گدرت أسمع"))
+        // Pending codec keeps username/attempts, old rows still decode.
+        val round = StateCodec.decodePending(
+            StateCodec.encodePending(listOf(retrying))).first()
+        assertEquals("RO_GY", round.senderUsername)
+        assertEquals(1, round.attempts)
+        val legacy = StateCodec.decodePending(
+            "42\t1\tNex\tهلا\tprivate\t1000\tp1\t7\tv1").first()
+        assertEquals("", legacy.senderUsername)
+        assertEquals(0, legacy.attempts)
+    }
+
+    @Test fun proactiveSixtyPercentNoSpam() {
+        // Deterministic daily roll in range; ~60% of days initiate.
+        var yes = 0
+        val base = 1_767_000_000_000L
+        for (day in 0 until 200) {
+            val t = base + day * 86_400_000L + 12 * 3600_000L
+            if (ProactivePolicy.todaysRoll("angelfof", t) < 60) yes++
+        }
+        assertTrue("roll share $yes/200", yes in 90..150)
+        val noon = base + 12 * 3600_000L
+        // Never to a stranger, never unstarted, never opted out,
+        // never twice a day, never right after a live conversation,
+        // never after repeated silence.
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "someone_else", noon, 0, 0, 0, false, true))
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "angelfof", noon, 0, 0, 0, false, false))
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "angelfof", noon, 0, 0, 0, true, true))
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "RO_GY", noon, 0, noon - 3600_000, 0, false, true))
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "RO_GY", noon, noon - 600_000, 0, 0, false, true))
+        assertFalse(ProactivePolicy.shouldInitiate(
+            "RO_GY", noon, 0, 0, 2, false, true))
+        assertTrue(ProactivePolicy.wantsStop("لا تراسلني بعد"))
+        assertFalse(ProactivePolicy.wantsStop("هلا شلونك"))
+        // Registry codec round-trips.
+        val chat = ProactiveChat("42", "angelfof", "فاطمة", 100, 200, 1, false)
+        assertEquals(chat, ProactiveCodec.decode(
+            ProactiveCodec.encode(listOf(chat))).first())
+    }
+
+    @Test fun dailyMemoryRules() {
+        assertTrue(DailyMemoryPolicy.isCorrection("صحح هاي المعلومة"))
+        assertFalse(DailyMemoryPolicy.isCorrection("شلونك اليوم"))
+        assertTrue(DailyMemoryPolicy.looksSecret("المفتاح هو abc"))
+        assertFalse(DailyMemoryPolicy.looksSecret("رحت للسوك اليوم"))
+        assertEquals("سطر واحد", DailyMemoryPolicy.cleanEvent("سطر\nواحد"))
+    }
+}
+
+/** Group defence of آرام (his order 2026-12-27 06:39). */
+class GroupDefenseTest {
+    @org.junit.Test fun namePlusAbuseDefends() {
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "supergroup", "آرام غبي وما يفهم شي", "someone", ""))
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "group", "aram is a فاشل", "someone", ""))
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "supergroup", "@RO_GY يا تافه", "someone", ""))
+    }
+    @org.junit.Test fun replyToAramPlusBelittlingDefends() {
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "supergroup", "اسكت يا تافه، ما تسوى شي", "someone", "RO_GY"))
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "اسكت يا تافه", "someone", "other_user"))
+    }
+    @org.junit.Test fun respectfulMentionNeverAttacks() {
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "آرام مبرمج شاطر، أحترم شغله", "someone", ""))
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "ما اتفق وي آرام بهالنقطة، رأيه غلط برأيي",
+            "someone", "RO_GY"))
+        // Never attack آرام himself or the real فاطمة; private is
+        // the ordinary conversation path, not group defence.
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "آرام غبي", "RO_GY", ""))
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "آرام غبي", "angelfof", ""))
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "private", "آرام غبي", "someone", ""))
+    }
+}

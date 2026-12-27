@@ -60,6 +60,12 @@ data class ProtoMessage(
     val senderId: String = "",
     /** Telegram voice/audio file_id when the message is a voice note. */
     val voiceFileId: String = "",
+    /** Sender's Telegram username (from.username): the only proof
+     *  for the real آرام @RO_GY / فاطمة @angelfof accounts. */
+    val senderUsername: String = "",
+    /** Username of the author of the replied-to message: a reply
+     *  abusing آرام (@RO_GY) triggers group defence. */
+    val replyToSenderUsername: String = "",
 )
 
 sealed interface ProtoEvent {

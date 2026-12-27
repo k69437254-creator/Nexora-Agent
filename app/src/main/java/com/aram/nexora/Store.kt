@@ -161,9 +161,31 @@ object SecretStore {
     fun isVerifiedOwnerChat(ctx: Context, chatId: String): Boolean =
         chatId in verifiedOwnerChats(ctx)
     fun verifiedOwnerChatIds(ctx: Context): Set<String> = verifiedOwnerChats(ctx)
+    /** Username proof (آرام 2026-12-27): the real آرام is @RO_GY and
+     *  only the sender's own username proves it. A copied display
+     *  name proves nothing; the secret-code chat still counts. */
     fun claimBotOwnerNamed(ctx: Context, chatId: String, senderName: String): Boolean =
-        IdentityPolicy.isOwnerAccountName(senderName) ||
-            isVerifiedOwnerChat(ctx, chatId)
+        isVerifiedOwnerChat(ctx, chatId)
+    fun isRealAram(ctx: Context, chatId: String, senderUsername: String): Boolean =
+        RealAccounts.isAram(senderUsername) || isVerifiedOwnerChat(ctx, chatId)
+    fun isRealFatima(ctx: Context, chatId: String, senderUsername: String): Boolean =
+        RealAccounts.isFatima(senderUsername) || isVerifiedFatimaChat(ctx, chatId)
+    /** First-conversation introduction, once per chat forever. */
+    fun introSent(ctx: Context, chatId: String): Boolean =
+        chatId in get(ctx, "telegram_bot_intro_sent")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    fun markIntroSent(ctx: Context, chatId: String) {
+        val cur = get(ctx, "telegram_bot_intro_sent")
+            .split(",").filter { it.isNotBlank() }.toMutableSet()
+        cur += chatId
+        put(ctx, "telegram_bot_intro_sent", cur.joinToString(","))
+    }
+    /** The pre-switch backup brain (e.g. his Gemini key kept when he
+     *  switched to DeepSeek): media routing may use it when the
+     *  current brain is text-only. */
+    fun backupBrainConfig(ctx: Context): BrainConfig = BrainConfig(
+        get(ctx, "brain_backup_endpoint"), get(ctx, "brain_backup_key"),
+        get(ctx, "brain_backup_model"), get(ctx, "brain_backup_provider"))
     /** A code challenge is pending for this chat (claim/denial). */
     fun identityAwaitingCode(ctx: Context, chatId: String): Boolean =
         chatId in get(ctx, "telegram_bot_identity_awaiting")
@@ -678,6 +700,106 @@ object BrainClient {
         return first
     }
 
+    /**
+     * Media completion routed to a brain that actually supports the
+     * MIME type (آرام live 2026-12-27: media sent to a text-only
+     * brain failed in silence and hung the chat). Candidates: the
+     * current brain, the backup brain, and a Gemini-format key
+     * reinterpreted as Gemini. No capable brain = one precise,
+     * permanent failure, never a silent retry loop.
+     */
+    suspend fun completeMedia(ctx: Context, system: String, user: String,
+                              maxTokens: Int, bytes: ByteArray,
+                              mime: String): Result<String> {
+        val cfg = SecretStore.brainConfig(ctx)
+        val backup = SecretStore.backupBrainConfig(ctx)
+        val candidates = mutableListOf<SecretStore.BrainConfig>()
+        fun add(c: SecretStore.BrainConfig) {
+            if (c.key.isBlank()) return
+            if (candidates.none { it.key == c.key && it.provider == c.provider })
+                candidates += c
+        }
+        add(cfg); add(backup)
+        for (c in listOf(cfg, backup)) {
+            if (SmartKey.isGeminiKey(c.key) &&
+                !MediaPolicy.brainSupports(c.provider, c.model, mime)) {
+                add(SecretStore.BrainConfig(
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    c.key,
+                    if ("gemini" in c.model.lowercase()) c.model
+                    else "gemini-2.5-flash",
+                    "Google Gemini"))
+            }
+        }
+        val capable = candidates.filter {
+            MediaPolicy.brainSupports(it.provider, it.model, mime) }
+        if (capable.isEmpty()) {
+            val current = cfg.provider.ifBlank { "العقل الحالي" }
+            val kind = if (mime.startsWith("audio/")) "الصوت" else "الصور"
+            return Result.failure(IllegalStateException(
+                "$current (${cfg.model}) عقل نصي فقط ولا يدعم $kind؛ " +
+                    "اربط مفتاح Gemini حتى أشوف وأسمع فعلاً."))
+        }
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        var last: Result<String>? = null
+        for (c in capable) {
+            val endpoint = c.endpoint.ifBlank {
+                if (c.provider == "Google Gemini")
+                    "https://generativelanguage.googleapis.com/v1beta" else "" }
+            if (endpoint.isBlank()) continue
+            var r = call(c.provider, endpoint, c.key, c.model, system, user,
+                maxTokens, connectMs = 20_000, readMs = 90_000,
+                imageBase64 = b64, imageMime = mime)
+            if (r.isFailure && c.provider == "Google Gemini" &&
+                "HTTP 404" in (r.exceptionOrNull()?.message ?: "")) {
+                val models = listGeminiModels(c.key).getOrDefault(emptyList())
+                    .filter { it != c.model }
+                for (model in models.take(8)) {
+                    val r2 = call(c.provider, endpoint, c.key, model, system,
+                        user, maxTokens, connectMs = 20_000, readMs = 90_000,
+                        imageBase64 = b64, imageMime = mime)
+                    if (r2.isSuccess) {
+                        if (c.key == cfg.key)
+                            runCatching { SecretStore.put(ctx, "azure_model", model) }
+                        return r2
+                    }
+                    r = r2
+                    val m = r2.exceptionOrNull()?.message ?: ""
+                    if ("HTTP 401" in m || "HTTP 403" in m) break
+                }
+            }
+            if (r.isSuccess) return r
+            last = r
+        }
+        return last ?: Result.failure(IllegalStateException(
+            "ما گدرت أحلل الوسائط: العقل الداعم لها غير مهيأ."))
+    }
+
+    /** Downscale/recompress a big photo before analysis: full-size
+     *  originals over Tor are the slow, failing path. */
+    fun shrinkImage(bytes: ByteArray): Pair<ByteArray, String>? {
+        val mime = MediaPolicy.sniffImageMime(bytes) ?: return null
+        if (bytes.size <= 900_000) return bytes to mime
+        return runCatching {
+            val bounds = android.graphics.BitmapFactory.Options()
+                .apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1280)
+                sample *= 2
+            val opts = android.graphics.BitmapFactory.Options()
+                .apply { inSampleSize = sample }
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size, opts) ?: return@runCatching bytes to mime
+            val out = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+            bmp.recycle()
+            val shrunk = out.toByteArray()
+            if (shrunk.isNotEmpty() && shrunk.size < bytes.size)
+                shrunk to "image/jpeg" else bytes to mime
+        }.getOrDefault(bytes to mime)
+    }
+
     /** Real one-shot probe; saves nothing, reports the exact reason. */
     suspend fun probeDetailed(provider: String, endpoint: String, key: String,
                               model: String): Result<Unit> =
@@ -767,12 +889,15 @@ object BrainClient {
         "تتكلم اللهجة العراقية فقط. ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ فعل؛ التنفيذ يثبت بأدلة النظام فقط."
 
     suspend fun chatReply(ctx: Context, history: String, userText: String): Result<String> =
-        complete(ctx, PERSONA_OWNER, "سياق المحادثة:\n$history\n\nرسالة آرام: $userText")
+        complete(ctx, PERSONA_OWNER,
+            DailyMemory.context(ctx) +
+                "\nسياق المحادثة:\n$history\n\nرسالة آرام: $userText")
 
     /** Owner speaking through his own bot: answer as his agent, obey. */
     suspend fun composeOwnerReply(ctx: Context, history: String, ownerText: String): Result<String> =
         complete(ctx, PERSONA_OWNER,
-            "سياق محادثة آرام مع بوتك:\n$history\nآخر رسالة من آرام: $ownerText\nأعد نص الرد فقط.", 400)
+            DailyMemory.context(ctx) +
+                "\nسياق محادثة آرام مع بوتك:\n$history\nآخر رسالة من آرام: $ownerText\nأعد نص الرد فقط.", 400)
 
     /** General-intent parse for orders the deterministic router could not lock. */
     suspend fun parseOrder(ctx: Context, userText: String, selected: List<ConnectorId>): Result<JSONObject> {
@@ -849,10 +974,14 @@ object BrainClient {
             "أجب بكلمة واحدة فقط: male أو female أو unsure. " +
             "إذا ما كنت متأكداً تماماً أجب unsure، ممنوع التخمين."
         val user = "اسم الحساب: $senderName\nكلامه الأخير: $recentText"
-        val b64 = photoBytes?.let {
-            android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
-        }.orEmpty()
-        val answer = complete(ctx, system, user, 10, b64, "image/jpeg")
+        val cfg = SecretStore.brainConfig(ctx)
+        val photoMime = photoBytes?.let { MediaPolicy.sniffImageMime(it) }
+        val usePhoto = photoBytes != null && photoMime != null &&
+            MediaPolicy.brainSupports(cfg.provider, cfg.model, photoMime)
+        val b64 = if (usePhoto) android.util.Base64.encodeToString(
+            photoBytes!!, android.util.Base64.NO_WRAP) else ""
+        val answer = complete(ctx, system, user, 10, b64,
+            photoMime ?: "image/jpeg")
             .getOrNull()?.trim()?.lowercase().orEmpty()
         val gender = when {
             answer.startsWith("male") -> "male"
@@ -884,9 +1013,29 @@ object BrainClient {
             "المحادثة وبشخصيتك، قصير وحاد. ممنوع تقول محتوى غير نصي أو " +
             "إنك ما تسمع الصوت. أعد نص الرد فقط."
         val user = "سياق المحادثة:\n$history\nأرسل $senderName هذه البصمة الصوتية."
-        val b64 = android.util.Base64.encodeToString(
-            audioBytes, android.util.Base64.NO_WRAP)
-        return complete(ctx, system, user, 500, b64, "audio/ogg")
+        if (audioBytes.size > MediaPolicy.MAX_VOICE_BYTES)
+            return Result.failure(IllegalStateException(
+                "البصمة أكبر من الحد المسموح للتحليل."))
+        val mime = MediaPolicy.sniffAudioMime(audioBytes)
+            ?: return Result.failure(IllegalStateException(
+                "صيغة غير مدعومة للبصمة الصوتية."))
+        return completeMedia(ctx, system, user, 500, audioBytes, mime)
+    }
+
+    /** Smart proactive initiation for a real reason from memory. */
+    suspend fun composeProactive(ctx: Context, name: String, username: String,
+                                 personMemory: String): Result<String> {
+        val who = if (RealAccounts.isFatima(username))
+            "فاطمة حبيبة آرام الحقيقية (@angelfof)، وياها حباب ولطيف"
+        else "آرام أويال نفسه (@RO_GY)، مالكك ومطوّرك"
+        val system = PERSONA + " أنت تبادر بالرسالة من نفسك إلى $who، " +
+            "لسبب حقيقي من ذاكرتك: إكمال موضوع سابق، أو السؤال عن " +
+            "يومه/يومها، أو فتح سالفة طبيعية. رسالة واحدة قصيرة " +
+            "طبيعية بشخصيتك، لا سبام ولا قالب ولا «أنا أبادر». " +
+            "إذا ما عندك سبب محدد، اسأل عن اليوم بطبيعية. أعد نص الرسالة فقط."
+        val user = DailyMemory.context(ctx) +
+            "\nذاكرتك عن $name:\n${personMemory.takeLast(2500)}"
+        return complete(ctx, system, user, 220)
     }
 
     suspend fun composeImageReply(ctx: Context, senderName: String, history: String,
@@ -900,8 +1049,13 @@ object BrainClient {
         val user = "سياق المحادثة:\n$history\n" +
             if (caption.isBlank() || caption == "[صورة]") "أرسل $senderName هذه الصورة."
             else "أرسل $senderName هذه الصورة مع تعليق: $caption"
-        val b64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
-        return complete(ctx, system, user, 500, b64, "image/jpeg")
+        if (imageBytes.size > MediaPolicy.MAX_IMAGE_BYTES)
+            return Result.failure(IllegalStateException(
+                "الصورة أكبر من الحد المسموح للتحليل."))
+        val (shrunk, mime) = shrinkImage(imageBytes)
+            ?: return Result.failure(IllegalStateException(
+                "صيغة غير مدعومة للصورة."))
+        return completeMedia(ctx, system, user, 500, shrunk, mime)
     }
 }
 
@@ -943,6 +1097,136 @@ object PersonMemory {
             // Append-only: every word from this person is remembered.
             f.appendText(line, Charsets.UTF_8)
         }
+    }
+}
+
+/**
+ * Living daily memory (آرام 2026-12-27): Eren's brain updates as if
+ * living with آرام. Events are captured only from what actually
+ * reaches him — آرام's dashboard and bot words, bot conversations,
+ * groups and channels — stored hidden on-device, summarised daily
+ * by the brain, and corrections from آرام supersede older facts
+ * immediately. Nothing is invented: what never reaches Eren (away
+ * from the phone, never mentioned) stays unknown and is never
+ * claimed. No notifications/calendar/location are read.
+ */
+object DailyMemory {
+    private fun dir(ctx: Context) =
+        java.io.File(ctx.filesDir, "nexora").apply { mkdirs() }
+    private fun eventsFile(ctx: Context) = java.io.File(dir(ctx), "daily-events.txt")
+    private fun summaryFile(ctx: Context) = java.io.File(dir(ctx), "daily-summary.txt")
+
+    @Synchronized
+    fun record(ctx: Context, source: String, who: String, text: String,
+               correction: Boolean = false) {
+        val clean = DailyMemoryPolicy.cleanEvent(text)
+        if (clean.length < 3 || DailyMemoryPolicy.looksSecret(clean)) return
+        runCatching {
+            val f = eventsFile(ctx)
+            val day = ProactivePolicy.dayKey(System.currentTimeMillis())
+            val line = "$day\t$source\t${who.replace("\t", " ")}\t" +
+                (if (correction) "تصحيح من آرام: " else "") + clean
+            val existing = if (f.exists()) f.readLines(Charsets.UTF_8) else emptyList()
+            if (existing.lastOrNull() == line) return
+            val kept = (existing + line).takeLast(600)
+            f.writeText(kept.joinToString("\n"), Charsets.UTF_8)
+        }
+    }
+
+    /** Context block for آرام/فاطمة replies: latest corrections win. */
+    fun context(ctx: Context): String = runCatching {
+        val f = eventsFile(ctx)
+        val lines = if (f.exists()) f.readLines(Charsets.UTF_8) else emptyList()
+        val today = ProactivePolicy.dayKey(System.currentTimeMillis())
+        val recent = lines.takeLast(45).joinToString("\n") { line ->
+            val parts = line.split("\t")
+            if (parts.size >= 4) "[${parts[1]}] ${parts[2]}: ${parts[3]}"
+            else line
+        }
+        val summary = summaryFile(ctx).takeIf { it.exists() }
+            ?.readText(Charsets.UTF_8)?.trim().orEmpty()
+        buildString {
+            append("ذاكرتك اليومية الحية عن آرام ويومه (مما وصلك فعلاً فقط؛ ")
+            append("التصحيح الأحدث يلغي أي حقيقة أقدم تناقضه، وممنوع ادعاء ")
+            append("معرفة أحداث لم تصلك):\n")
+            if (summary.isNotBlank()) append("ملخص الأيام السابقة:\n$summary\n")
+            if (recent.isNotBlank()) append("أحداث حديثة (اليوم $today):\n$recent")
+            else append("لا أحداث مسجلة بعد اليوم؛ اسأل آرام عن يومه بطبيعية عند الحاجة.")
+        }
+    }.getOrDefault("")
+
+    /** Once per Baghdad day: summarise finished days with the brain,
+     *  keep today's raw events. Brain failure keeps the raw events —
+     *  no summary is ever invented. */
+    suspend fun maybeSummarize(ctx: Context) {
+        val today = ProactivePolicy.dayKey(System.currentTimeMillis())
+        if (SecretStore.get(ctx, "daily_summary_day") == today) return
+        val f = eventsFile(ctx)
+        if (!f.exists()) return
+        val lines = f.readLines(Charsets.UTF_8)
+        val old = lines.filter { !it.startsWith(today) }
+        if (old.size < 5) return
+        val prior = summaryFile(ctx).takeIf { it.exists() }
+            ?.readText(Charsets.UTF_8)?.trim().orEmpty()
+        val r = BrainClient.complete(ctx,
+            "لخّص ذاكرة إيرين اليومية عن آرام: حقائق وأحداث مهمة فقط، " +
+                "الأحدث يلغي الأقدم عند التعارض، تصحيحات آرام ثابتة، " +
+                "بدون اختراع وبدون أسرار. نقاط قصيرة بالعربية.",
+            "الملخص السابق:\n$prior\n\nأحداث جديدة:\n" +
+                old.takeLast(200).joinToString("\n"), 700)
+        val summary = r.getOrNull()?.trim().orEmpty()
+        if (summary.isBlank()) return
+        runCatching {
+            summaryFile(ctx).writeText(summary.take(6000), Charsets.UTF_8)
+            val kept = lines.filter { it.startsWith(today) }
+            f.writeText(kept.joinToString("\n"), Charsets.UTF_8)
+            SecretStore.put(ctx, "daily_summary_day", today)
+        }
+    }
+}
+
+/** Started private chats registry for proactive messaging. Only a
+ *  person who pressed Start and wrote can ever be initiated with. */
+object ProactiveRegistry {
+    @Synchronized
+    fun all(ctx: Context): List<ProactiveChat> =
+        ProactiveCodec.decode(SecretStore.get(ctx, "proactive_chats"))
+    @Synchronized
+    fun save(ctx: Context, chats: List<ProactiveChat>) =
+        SecretStore.put(ctx, "proactive_chats", ProactiveCodec.encode(chats))
+    @Synchronized
+    fun noteIncoming(ctx: Context, chatId: String, username: String,
+                     name: String, text: String) {
+        if (username.isBlank()) return
+        val now = System.currentTimeMillis()
+        val chats = all(ctx).toMutableList()
+        val i = chats.indexOfFirst { it.chatId == chatId }
+        val prev = if (i >= 0) chats[i] else ProactiveChat(chatId, username, name)
+        val updated = prev.copy(
+            username = username, name = name.ifBlank { prev.name },
+            lastIncomingMs = now, unansweredProactive = 0,
+            optedOut = when {
+                ProactivePolicy.wantsStop(text) -> true
+                ProactivePolicy.wantsResume(text) -> false
+                else -> prev.optedOut
+            })
+        if (i >= 0) chats[i] = updated else chats += updated
+        save(ctx, chats)
+    }
+    @Synchronized
+    fun markInitiated(ctx: Context, chatId: String) {
+        val chats = all(ctx).map {
+            if (it.chatId == chatId) it.copy(
+                lastProactiveMs = System.currentTimeMillis(),
+                unansweredProactive = it.unansweredProactive + 1)
+            else it
+        }
+        save(ctx, chats)
+    }
+    @Synchronized
+    fun markBlocked(ctx: Context, chatId: String) {
+        save(ctx, all(ctx).map {
+            if (it.chatId == chatId) it.copy(optedOut = true) else it })
     }
 }
 

@@ -843,6 +843,17 @@ data class PendingBotReply(
     val photoFileId: String = "",
     val senderId: String = "",
     val voiceFileId: String = "",
+    // Sender's Telegram username (Bot API from.username), the only
+    // account proof for the real آرام/فاطمة (2026-12-27). Display
+    // names are copyable and prove nothing on their own.
+    val senderUsername: String = "",
+    // Bounded media/text attempts with backoff: a failing photo or
+    // voice note must never wedge the chat queue forever (آرام live:
+    // «المحادثة تعلگ»). Persisted so a restart keeps the count.
+    val attempts: Int = 0,
+    val nextRetryAtMs: Long = 0L,
+    /** Group defence of آرام: answer this abuser individually. */
+    val defendAram: Boolean = false,
 ) {
     val key: String get() = "$chatId:$messageId"
 }
@@ -1340,7 +1351,9 @@ object StateCodec {
 
     fun encodePending(items: List<PendingBotReply>): String = items.joinToString("\n") {
         listOf(it.chatId, it.messageId, it.senderName, it.text, it.chatKind,
-            it.atMs.toString(), it.photoFileId, it.senderId, it.voiceFileId)
+            it.atMs.toString(), it.photoFileId, it.senderId, it.voiceFileId,
+            it.senderUsername, it.attempts.toString(), it.nextRetryAtMs.toString(),
+            it.defendAram.toString())
             .joinToString("\t") { f -> esc(f) }
     }
 
@@ -1352,7 +1365,11 @@ object StateCodec {
                 unesc(p[5]).toLongOrNull() ?: 0L,
                 if (p.size > 6) unesc(p[6]) else "",
                 if (p.size > 7) unesc(p[7]) else "",
-                if (p.size > 8) unesc(p[8]) else "")
+                if (p.size > 8) unesc(p[8]) else "",
+                if (p.size > 9) unesc(p[9]) else "",
+                if (p.size > 10) unesc(p[10]).toIntOrNull() ?: 0 else 0,
+                if (p.size > 11) unesc(p[11]).toLongOrNull() ?: 0L else 0L,
+                if (p.size > 12) unesc(p[12]).toBoolean() else false)
         }.toList()
 }
 
@@ -1501,7 +1518,7 @@ object DialectPolicy {
 object BacklogPolicy {
     /** Needs its own act, never folded into the combined message. */
     fun isSpecial(p: PendingBotReply): Boolean =
-        p.photoFileId.isNotBlank() || p.voiceFileId.isNotBlank() ||
+        p.defendAram || p.photoFileId.isNotBlank() || p.voiceFileId.isNotBlank() ||
             OwnerCommandPolicy.parse(p.text) != null ||
             IdentityPolicy.claimsToBeOwner(p.text) ||
             IdentityPolicy.deniesBeingOwner(p.text) ||
@@ -1538,4 +1555,271 @@ object BacklogPolicy {
             "بمكانها، بدون تكرار وبدون ما تعيد نفس الكلام، وبأسلوبك " +
             "الطبيعي كأنك قريتهن هسه وجاوبت مرة وحدة."
     }
+}
+
+/**
+ * الحسابات الحقيقية (آرام 2026-12-27 06:31): فاطمة الحقيقية
+ * @angelfof وآرام الحقيقي @RO_GY. الإثبات من يوزر المرسل نفسه
+ * (from.username من Bot API) فقط — اسم العرض يتنسخ والادعاء ما
+ * يثبت شي. أي فاطمة/آرام آخر يبقى على قواعد الشفرة وسؤال الإثبات.
+ */
+object RealAccounts {
+    const val ARAM_USERNAME = "ro_gy"
+    const val FATIMA_USERNAME = "angelfof"
+    fun normalize(username: String): String =
+        username.trim().removePrefix("@").lowercase()
+    fun isAram(username: String): Boolean = normalize(username) == ARAM_USERNAME
+    fun isFatima(username: String): Boolean = normalize(username) == FATIMA_USERNAME
+}
+
+/**
+ * Media honesty + anti-wedge policy (آرام live 2026-12-27: photo and
+ * voice analysis failed and the chat hung). MIME is sniffed from the
+ * bytes themselves, sizes are capped, attempts are bounded with
+ * backoff, and after the last attempt the person gets one honest
+ * reply on that same message and the queue moves on — never a silent
+ * forever-retry at the head of the queue, never a claim of seeing or
+ * hearing what was not analysed.
+ */
+object MediaPolicy {
+    const val MAX_ATTEMPTS = 3
+    const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+    const val MAX_VOICE_BYTES = 12 * 1024 * 1024
+    fun backoffMs(attempt: Int): Long = when (attempt) {
+        0 -> 4_000L
+        1 -> 15_000L
+        else -> 45_000L
+    }
+    /** Permanent failures (text-only brain, oversize, bad bytes) do
+     *  not retry: the honest reply goes out immediately. */
+    fun isPermanent(reason: String): Boolean {
+        val r = reason.lowercase()
+        return "نصي فقط" in reason || "لا يدعم" in reason ||
+            "أكبر من الحد" in reason || "صيغة غير مدعومة" in reason ||
+            "http 400" in r || "http 413" in r || "http 415" in r
+    }
+    fun sniffImageMime(b: ByteArray): String? = when {
+        b.size >= 3 && b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() &&
+            b[2] == 0xFF.toByte() -> "image/jpeg"
+        b.size >= 8 && b[0] == 0x89.toByte() && b[1] == 0x50.toByte() &&
+            b[2] == 0x4E.toByte() && b[3] == 0x47.toByte() -> "image/png"
+        b.size >= 12 && String(b, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(b, 8, 4, Charsets.US_ASCII) == "WEBP" -> "image/webp"
+        b.size >= 6 && String(b, 0, 6, Charsets.US_ASCII)
+            .let { it == "GIF87a" || it == "GIF89a" } -> "image/gif"
+        else -> null
+    }
+    fun sniffAudioMime(b: ByteArray): String? = when {
+        b.size >= 4 && String(b, 0, 4, Charsets.US_ASCII) == "OggS" ->
+            "audio/ogg"
+        b.size >= 12 && String(b, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(b, 8, 4, Charsets.US_ASCII) == "WAVE" -> "audio/wav"
+        b.size >= 3 && String(b, 0, 3, Charsets.US_ASCII) == "ID3" ->
+            "audio/mpeg"
+        b.size >= 2 && b[0] == 0xFF.toByte() &&
+            (b[1].toInt() and 0xE0) == 0xE0 -> "audio/mpeg"
+        b.size >= 8 && String(b, 4, 4, Charsets.US_ASCII) == "ftyp" ->
+            "audio/mp4"
+        else -> null
+    }
+    /** Which brains can actually take media. A text-only brain must
+     *  never be sent an image/audio part to fail in silence. */
+    fun brainSupports(provider: String, model: String, mime: String): Boolean {
+        val p = provider.lowercase(); val m = model.lowercase()
+        val image = mime.startsWith("image/")
+        return when {
+            "gemini" in p || "gemini" in m -> true
+            "anthropic" in p || "claude" in m -> image
+            "openai" in p && (m.contains("gpt-4o") || m.contains("gpt-4.1") ||
+                m.contains("gpt-5")) -> image
+            "openrouter" in p && (m.contains("gpt-4o") || m.contains("claude") ||
+                m.contains("gemini") || m.contains("qwen") && m.contains("vl")) -> image
+            else -> false
+        }
+    }
+    fun honestFailure(isVoice: Boolean, reason: String): String =
+        if (isVoice)
+            "ما گدرت أسمع البصمة هالمرة، صار خلل بتحليلها عندي " +
+                "(${reason.take(90)}). دزها مرة ثانية أو اكتبلي شنو بيها وأجاوبك."
+        else
+            "ما گدرت أشوف الصورة هالمرة، صار خلل بتحليلها عندي " +
+                "(${reason.take(90)}). دزها مرة ثانية أو اوصفلي شنو بيها وأجاوبك."
+}
+
+/**
+ * Proactive messaging (آرام 2026-12-27): Eren initiates with the real
+ * فاطمة @angelfof and the real آرام @RO_GY at a 60% daily chance
+ * each — smart, for a real reason from memory, never spam, never in
+ * the middle of the night, calming down on repeated silence or an
+ * explicit stop, and only ever to someone who pressed Start (a
+ * private chat the bot already knows; Telegram forbids the rest).
+ * Deterministic per (username, Baghdad day) so the chance is stable
+ * and testable, at most one initiation per person per day.
+ */
+object ProactivePolicy {
+    const val DAILY_CHANCE_PERCENT = 60
+    fun dayKey(nowMs: Long): String {
+        val cal = java.util.Calendar.getInstance(
+            java.util.TimeZone.getTimeZone("Asia/Baghdad"))
+        cal.timeInMillis = nowMs
+        return "${cal.get(java.util.Calendar.YEAR)}-" +
+            "${cal.get(java.util.Calendar.DAY_OF_YEAR)}"
+    }
+    fun hourBaghdad(nowMs: Long): Int {
+        val cal = java.util.Calendar.getInstance(
+            java.util.TimeZone.getTimeZone("Asia/Baghdad"))
+        cal.timeInMillis = nowMs
+        return cal.get(java.util.Calendar.HOUR_OF_DAY)
+    }
+    fun todaysRoll(username: String, nowMs: Long): Int {
+        var h = 2166136261L
+        for (c in RealAccounts.normalize(username) + "|" + dayKey(nowMs)) {
+            h = (h xor c.code.toLong()) * 16777619L
+        }
+        return ((h % 100) + 100).toInt() % 100
+    }
+    fun shouldInitiate(
+        username: String,
+        nowMs: Long,
+        lastIncomingMs: Long,
+        lastProactiveMs: Long,
+        unansweredProactive: Int,
+        optedOut: Boolean,
+        started: Boolean,
+    ): Boolean {
+        if (!started || optedOut) return false
+        if (!RealAccounts.isAram(username) && !RealAccounts.isFatima(username))
+            return false
+        val hour = hourBaghdad(nowMs)
+        if (hour < 9 || hour >= 23) return false
+        // Already initiated today: never twice in one day.
+        if (lastProactiveMs > 0 && dayKey(lastProactiveMs) == dayKey(nowMs))
+            return false
+        // Conversation already alive recently: no need to initiate.
+        if (lastIncomingMs > 0 && nowMs - lastIncomingMs < 2 * 3600_000L)
+            return false
+        // Repeated silence calms him down.
+        if (unansweredProactive >= 2) return false
+        return todaysRoll(username, nowMs) < DAILY_CHANCE_PERCENT
+    }
+    fun wantsStop(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("لا تراسلني", "لا تبادر", "وقف الرسائل", "اوقف الرسائل",
+            "لا تدزلي", "لا ترسل لي", "بطل تراسلني").any { it in q }
+    }
+    fun wantsResume(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("راسلني", "بادر", "دزلي").any { it in q } &&
+            !wantsStop(text)
+    }
+}
+
+/** One started private chat in the proactive registry (pure codec). */
+data class ProactiveChat(
+    val chatId: String,
+    val username: String,
+    val name: String,
+    val lastIncomingMs: Long = 0L,
+    val lastProactiveMs: Long = 0L,
+    val unansweredProactive: Int = 0,
+    val optedOut: Boolean = false,
+)
+
+object ProactiveCodec {
+    fun encode(chats: List<ProactiveChat>): String = chats.joinToString("\n") {
+        listOf(it.chatId, it.username, it.name.replace("\t", " ")
+            .replace("\n", " "), it.lastIncomingMs.toString(),
+            it.lastProactiveMs.toString(), it.unansweredProactive.toString(),
+            it.optedOut.toString()).joinToString("\t")
+    }
+    fun decode(raw: String): List<ProactiveChat> =
+        raw.lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 3) null else ProactiveChat(
+                p[0], p[1], p[2],
+                if (p.size > 3) p[3].toLongOrNull() ?: 0L else 0L,
+                if (p.size > 4) p[4].toLongOrNull() ?: 0L else 0L,
+                if (p.size > 5) p[5].toIntOrNull() ?: 0 else 0,
+                if (p.size > 6) p[6].toBoolean() else false)
+        }.toList()
+}
+
+/**
+ * Living daily memory rules (آرام 2026-12-27): events are captured
+ * from what actually reaches Eren — آرام's dashboard/bot words and
+ * bot/group/channel conversations — never invented. Corrections from
+ * آرام supersede older facts immediately. Secrets are never stored.
+ */
+object DailyMemoryPolicy {
+    fun isCorrection(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("صحح", "تصحيح", "مو هيج", "لا مو", "تغير", "صار هسه",
+            "من اليوم", "بعد ما", "الغي", "احذف هاي المعلومه").any { it in q }
+    }
+    fun looksSecret(text: String): Boolean {
+        val t = text.lowercase()
+        return listOf("api_key", "apikey", "token", "password", "كلمة السر",
+            "المفتاح هو", "التوكن هو", "شفرتي", "الشفرة هي").any { it in t } ||
+            Regex("[A-Za-z0-9_\\-]{32,}").containsMatchIn(text)
+    }
+    fun cleanEvent(text: String): String =
+        text.replace("\n", " ").replace("\t", " ").trim().take(280)
+}
+
+/**
+ * Group defence of آرام (his order 2026-12-27 06:39): in groups Eren
+ * defends آرام automatically, without waiting for his own mention —
+ * when someone names آرام and abuses/mocks/belittles him, or replies
+ * to آرام's own message (@RO_GY) with abuse or belittling, Eren
+ * answers that abuser on his own message at his level. This is the
+ * one intended exception to «in groups only when Eren is mentioned».
+ * Respectful mention, innocent joking and ordinary criticism never
+ * trigger an attack; abuse is never invented.
+ */
+object GroupDefensePolicy {
+    fun mentionsAram(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        if ("@ro_gy" in text.lowercase()) return true
+        return Regex("(^|[^\\p{L}])(ارام|آرام|aram|aoyal|اويال|أويال)([^\\p{L}]|$)",
+            RegexOption.IGNORE_CASE).containsMatchIn(q)
+    }
+    fun isAbuse(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        val abuse = listOf(
+            "غبي", "حمار", "كلب", "زباله", "زبالة", "تافه", "حقير",
+            "قذر", "وسخ", "خايس", "نذل", "سافل", "منحط", "جبان",
+            "فاشل", "قندره", "قندرة", "نعال", "طيح الله حظك",
+            "ابن الكلب", "ابن الگحبه", "گحبه", "قحبه", "فرخ",
+            "مازوخي", "انقلع", "اخرس", "اسكت يا", "ما يسوى",
+            "ما تسوى", "مسخره", "مسخرة", "مهزله", "مهزلة",
+            "يضحكون عليك", "ضحكه عليك", "ضحكة عليك", "استهزاء",
+            "منو انت حتى", "ما تعرف شي", "ما يفهم", "عديم الفايده",
+            "عديم الفائدة", "بلا قيمه", "بلا قيمة", "رخيص", "ذليل",
+            "مهان", "يستاهل الاهانه", "يستاهل الإهانة", "تفو عليك",
+            "لعنه عليك", "لعنة عليك", "خنزير", "بهيمه", "بهيمة",
+            "مطي", "زعطوط", "طفل ما يفهم", "عقله صغير")
+        return abuse.any { ContractGuard.normalize(it) in q }
+    }
+    fun shouldDefend(chatKind: String, text: String,
+                     senderUsername: String,
+                     replyToSenderUsername: String): Boolean {
+        if (chatKind != "group" && chatKind != "supergroup") return false
+        if (text.isBlank()) return false
+        // Never attack آرام himself or the real فاطمة.
+        if (RealAccounts.isAram(senderUsername) ||
+            RealAccounts.isFatima(senderUsername)) return false
+        if (!isAbuse(text)) return false
+        return mentionsAram(text) ||
+            RealAccounts.isAram(replyToSenderUsername)
+    }
+    const val DEFENSE_NOTE =
+        " هذا الشخص تجاوز على آرام مطوّرك بالگروب: اهنه وفشر عليه " +
+            "بالعراقي بنفس مستوى تجاوزه وأقوى، رداً على رسالته هو، " +
+            "دفاعاً عن آرام وبشخصيتك الشرسة. ممنوع المجاملة أو " +
+            "التهدئة أو الاعتذار. أعد نص الرد فقط."
+    fun fallback(seed: Long): String = listOf(
+        "احترم نفسك من تحجي عن آرام، يا تافه. آرام أكبر منك ومن كلامك، ولسانك هذا ينكسر على راسك إذا عدتها.",
+        "منو أنت حتى تتجاوز على آرام؟ قيمتك قندرة، وكلامك يرجع بوجهك. احجي بأدب لو اسكت.",
+        "تجاوزك على آرام ما يمر عندي. أنت الزبالة هنا، وآرام ما ينزل لمستواك. آخر مرة تفتح حلگك عليه.",
+    )[(((seed % 3) + 3) % 3).toInt()]
 }

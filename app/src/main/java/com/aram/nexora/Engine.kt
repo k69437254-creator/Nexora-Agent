@@ -68,6 +68,11 @@ object BackgroundState {
         val q = PendingReplyQueue.remove(loadPending(ctx), key)
         prefs(ctx).edit().putString("pending_replies", StateCodec.encodePending(q)).apply()
     }
+    @Synchronized
+    fun updatePending(ctx: Context, item: PendingBotReply) {
+        val q = loadPending(ctx).map { if (it.key == item.key) item else it }
+        prefs(ctx).edit().putString("pending_replies", StateCodec.encodePending(q)).apply()
+    }
     fun loadPending(ctx: Context): List<PendingBotReply> =
         StateCodec.decodePending(prefs(ctx).getString("pending_replies", "") ?: "")
 
@@ -76,6 +81,10 @@ object BackgroundState {
     fun markBatteryAsked(ctx: Context) =
         prefs(ctx).edit().putBoolean("battery_asked", true).apply()
 }
+
+/** Lane result: DONE clears, RETRY_LATER is scheduled with backoff
+ *  and never blocks later messages, BLOCKED waits for stop/ready. */
+enum class LaneOutcome { DONE, RETRY_LATER, BLOCKED }
 
 object AgentEngine {
     // Engine work lives on Default, never on the UI lifecycle: leaving
@@ -251,6 +260,27 @@ object AgentEngine {
             is TelegramBotClient -> bot.chatType(msg.chatId)
             else -> "private"
         }
+        // Living daily memory (آرام 2026-12-27): everything that
+        // actually reaches Eren is captured — private, group and
+        // channel — before any early return. Secrets never stored.
+        val realAram = chatKind == "private" &&
+            SecretStore.isRealAram(ctx, msg.chatId, msg.senderUsername)
+        runCatching {
+            DailyMemory.record(ctx,
+                when (chatKind) {
+                    "channel" -> "قناة"
+                    "private" -> if (realAram) "آرام بالبوت" else "محادثة بوت"
+                    else -> "گروب"
+                },
+                msg.senderName.ifBlank { "مجهول" } +
+                    if (msg.senderUsername.isNotBlank())
+                        " (@${msg.senderUsername})" else "",
+                msg.text,
+                correction = realAram &&
+                    DailyMemoryPolicy.isCorrection(msg.text))
+            if (chatKind == "private") ProactiveRegistry.noteIncoming(
+                ctx, msg.chatId, msg.senderUsername, msg.senderName, msg.text)
+        }
         // Channel posts and their auto-forward into the discussion
         // group are recorded, never answered as conversation.
         if (chatKind == "channel" || msg.isAutomaticForward) {
@@ -264,15 +294,20 @@ object AgentEngine {
         val isChannelComment = discussionChannel != null &&
             (msg.replyToAutomaticForward ||
                 msg.replyToSenderChatId == discussionChannel.chatId)
-        if (!TelegramBotLimits.shouldAutoReply(
+        // Group defence exception (آرام 2026-12-27 06:39): abuse of
+        // آرام by name, or a reply abusing آرام's own message, is
+        // answered on the abuser even without mentioning Eren.
+        val defendAram = !AppState.stopLatched.value &&
+            GroupDefensePolicy.shouldDefend(chatKind, msg.text,
+                msg.senderUsername, msg.replyToSenderUsername)
+        if (!defendAram && !TelegramBotLimits.shouldAutoReply(
                 chatKind, msg.text, username, AppState.stopLatched.value,
                 replyToBot = msg.replyToBot, isChannelComment = isChannelComment)) return
         val key = msg.chatId + ":" + msg.id
         synchronized(botRepliedTo) { if (!botRepliedTo.add(key)) return }
-        // Owner only by آرام's own account name or a code-verified chat;
-        // nobody is assumed آرام (first-chat claim removed).
-        val isOwner = chatKind == "private" &&
-            SecretStore.claimBotOwnerNamed(ctx, msg.chatId, msg.senderName)
+        // Owner only by the real username @RO_GY or a code-verified
+        // chat; a copied display name proves nothing (2026-12-27).
+        val isOwner = realAram
         if (isOwner && IntentRouter.isStop(msg.text)) { stopAll(ctx, ""); return }
         val active = AppState.activeContract.value
         if (active != null && active.connector == ConnectorId.TELEGRAM &&
@@ -285,7 +320,8 @@ object AgentEngine {
         }
         val pending = PendingBotReply(msg.chatId, msg.id, msg.senderName,
             msg.text, chatKind, msg.atMs, msg.photoFileId, msg.senderId,
-            msg.voiceFileId)
+            msg.voiceFileId, senderUsername = msg.senderUsername,
+            defendAram = defendAram)
         BackgroundState.addPending(ctx, pending)
         drainReplyLane(ctx, bot, msg.chatId)
     }
@@ -306,15 +342,32 @@ object AgentEngine {
                             .filter { it.chatId == chatId }
                             .sortedBy { it.atMs }
                         if (queued.isEmpty()) break
-                        val (special, normal) = BacklogPolicy.partition(queued)
-                        val ok = when {
+                        // Anti-wedge (آرام live: «المحادثة تعلگ»): a
+                        // failing photo/voice waits out its backoff
+                        // while later messages are answered normally.
+                        val now = System.currentTimeMillis()
+                        val due = queued.filter { it.nextRetryAtMs <= now }
+                        if (due.isEmpty()) {
+                            val waitMs = (queued.minOf { it.nextRetryAtMs } - now)
+                                .coerceIn(1_000L, 60_000L)
+                            scope.launch {
+                                delay(waitMs)
+                                drainReplyLane(ctx, bot, chatId)
+                            }
+                            break
+                        }
+                        val (special, normal) = BacklogPolicy.partition(due)
+                        val outcome = when {
                             special.isNotEmpty() ->
                                 answerPending(ctx, bot, special.first())
                             normal.size == 1 ->
                                 answerPending(ctx, bot, normal.first())
                             else -> answerBatch(ctx, bot, normal)
                         }
-                        if (!ok) break
+                        if (outcome == LaneOutcome.BLOCKED) break
+                        // DONE and RETRY_LATER both continue: the
+                        // retrying item is now future-dated, so the
+                        // next due message is answered, never wedged.
                     }
                 } finally {
                     synchronized(replyLanes) { replyLanes.remove(chatId) }
@@ -323,23 +376,50 @@ object AgentEngine {
         }
     }
 
-    /** Answer one owed message. Returns false to retry later. */
+    /**
+     * Bounded media failure: schedule the retry with backoff and let
+     * later messages flow, or — last attempt / permanent failure —
+     * hand back one honest reply for this same message. The queue
+     * never wedges and sight/hearing is never faked.
+     */
+    private fun mediaFailure(ctx: Context, pending: PendingBotReply,
+                             isVoice: Boolean, reason: String):
+        Pair<LaneOutcome, String?> {
+        val clean = reason.take(140)
+        AppState.step(ctx, "فشل ${if (isVoice) "سماع بصمة" else "تحليل صورة"} " +
+            "${pending.senderName}: $clean")
+        if (!MediaPolicy.isPermanent(clean) &&
+            pending.attempts + 1 < MediaPolicy.MAX_ATTEMPTS) {
+            BackgroundState.updatePending(ctx, pending.copy(
+                attempts = pending.attempts + 1,
+                nextRetryAtMs = System.currentTimeMillis() +
+                    MediaPolicy.backoffMs(pending.attempts)))
+            return LaneOutcome.RETRY_LATER to null
+        }
+        return LaneOutcome.DONE to MediaPolicy.honestFailure(isVoice, clean)
+    }
+
+    /** Answer one owed message; see LaneOutcome. */
     private suspend fun answerPending(
         ctx: Context, bot: ChatProtocolClient, pending: PendingBotReply,
-    ): Boolean {
-        if (AppState.stopLatched.value) return false
+    ): LaneOutcome {
+        if (AppState.stopLatched.value) return LaneOutcome.BLOCKED
         if (bot.loginState().stage != LoginStage.READY) {
             runCatching { bot.start() }
-            if (bot.loginState().stage != LoginStage.READY) return false
+            if (bot.loginState().stage != LoginStage.READY)
+                return LaneOutcome.BLOCKED
         }
-        // «جاري الكتابة» for the other person only + a reaction when
-        // the meaning is clear (🖕 for insult, ❤️/😘, 👌, 👎, …).
+        // Reaction when the meaning is clear. «جاري الكتابة» is sent
+        // only while actually composing below, never left hanging.
         (bot as? TelegramBotClient)?.let { bc ->
-            bc.sendTyping(pending.chatId)
             ReactionPolicy.reactionFor(pending.text)?.let { emoji ->
                 bc.react(pending.chatId, pending.messageId, emoji)
             }
         }
+        val realAram = pending.chatKind == "private" &&
+            SecretStore.isRealAram(ctx, pending.chatId, pending.senderUsername)
+        val realFatima = pending.chatKind == "private" &&
+            SecretStore.isRealFatima(ctx, pending.chatId, pending.senderUsername)
         val seed = pending.messageId.toLongOrNull() ?: 0L
         // Identity is proven, never assumed: claim/denial triggers the
         // secret-code challenge; «اني منو؟» is answered from the
@@ -364,21 +444,24 @@ object AgentEngine {
                 // correct code still proves him next message.
                 identityReply = "الشفرة غلط. جرّب الصحيحة، ما أقفل عليك."
             }
-            IdentityPolicy.deniesBeingOwner(pending.text) ||
-                (IdentityPolicy.claimsToBeOwner(pending.text) &&
-                    !IdentityPolicy.isOwnerAccountName(pending.senderName)) -> {
+            !realAram && (IdentityPolicy.deniesBeingOwner(pending.text) ||
+                IdentityPolicy.claimsToBeOwner(pending.text)) -> {
                 SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, true)
                 identityReply = IdentityPolicy.codeChallenge(seed)
             }
             IdentityPolicy.asksWhoAmI(pending.text) ->
-                identityReply = IdentityPolicy.whoAmIAnswer(pending.senderName, seed)
+                identityReply = when {
+                    realAram -> "أنت آرام أويال، حسابك @RO_GY، مطوّري وصاحب أمري."
+                    realFatima -> "أنتِ فاطمة، حسابك @angelfof، سمچة آرام."
+                    else -> IdentityPolicy.whoAmIAnswer(pending.senderName, seed)
+                }
         }
         // فاطمة: مثبتة بسؤال أخت آرام (ملاك) وحدها اللطيفة؛ غيرها
         // معاملة عادية صارمة، والادعاء وحده لا يصدَّق أبداً.
         val isFatima = pending.chatKind == "private" &&
-            FatimaPolicy.isFatimaName(pending.senderName)
-        var fatimaVerified = isFatima &&
-            SecretStore.isVerifiedFatimaChat(ctx, pending.chatId)
+            (FatimaPolicy.isFatimaName(pending.senderName) || realFatima)
+        var fatimaVerified = realFatima || (isFatima &&
+            SecretStore.isVerifiedFatimaChat(ctx, pending.chatId))
         if (identityReply == null && isFatima && !fatimaVerified) {
             when {
                 SecretStore.fatimaAwaitingProof(ctx, pending.chatId) &&
@@ -398,30 +481,38 @@ object AgentEngine {
                 }
             }
         }
-        // Aram / Arαm / Aram Aoyal account = آرام the developer,
-        // proven as he named them; a stale code challenge never
-        // un-proves his own account.
-        if (pending.chatKind == "private" &&
-            IdentityPolicy.isOwnerAccountName(pending.senderName)) {
+        // @RO_GY = آرام the developer, proven by username; a stale
+        // code challenge never un-proves his real account.
+        if (realAram) {
             SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
         }
-        val isOwner = pending.chatKind == "private" &&
-            SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName) &&
+        val isOwner = realAram &&
             !SecretStore.identityAwaitingCode(ctx, pending.chatId)
         val chat = bot.chats().getOrNull()?.firstOrNull { it.id == pending.chatId }
         val historyList = bot.history(pending.chatId).getOrElse { emptyList() }
         val personMemory = PersonMemory.load(ctx, pending.chatId)
-        val history = (if (personMemory.isBlank()) "" else
+        val history = (if (isOwner || fatimaVerified)
+            DailyMemory.context(ctx) + "\n" else "") +
+            (if (personMemory.isBlank()) "" else
             "ذاكرة هذا الشخص وحده (لا تخلطها بغيره):\n$personMemory\n") +
             historyList.takeLast(16).joinToString("\n") {
                 (if (it.outgoing) "البوت: " else
                     "${IdentityPolicy.displayNameOrNull(it.senderName) ?: "الطرف الثاني"}: ") + it.text
             }
-        val genderNote = if (isOwner) "" else BrainClient.genderNote(
-            ctx, pending.chatId, pending.senderName,
-            historyList.filter { !it.outgoing }.takeLast(6)
-                .joinToString(" ") { it.text } + " " + pending.text,
-            (bot as? TelegramBotClient)?.profilePhotoBytes(pending.senderId))
+        // Gender cues never delay media: bounded, skipped for the
+        // real آرام/فاطمة whose gender is known.
+        val genderNote = when {
+            isOwner -> ""
+            fatimaVerified ->
+                " الطرف الثاني فاطمة أنثى؛ خاطبها بضمائر المؤنث دائماً."
+            else -> withTimeoutOrNull(10_000L) {
+                BrainClient.genderNote(
+                    ctx, pending.chatId, pending.senderName,
+                    historyList.filter { !it.outgoing }.takeLast(6)
+                        .joinToString(" ") { it.text } + " " + pending.text,
+                    (bot as? TelegramBotClient)?.profilePhotoBytes(pending.senderId))
+            } ?: " جنس الطرف الثاني غير مؤكد؛ صياغة محايدة دون افتراض."
+        }
         val contract = TaskContract("bot-" + pending.key, pending.text,
             ConnectorId.TELEGRAM, person = chat?.title ?: pending.senderName,
             action = AgentAction.REPLY_PERSON, continuous = true)
@@ -443,6 +534,10 @@ object AgentEngine {
         // and explicit publish orders execute, not mere chat.
         val ownerCommand = if (isOwner && identityReply == null)
             OwnerCommandPolicy.parse(pending.text) else null
+        if (identityReply == null || pending.photoFileId.isNotBlank() ||
+            pending.voiceFileId.isNotBlank()) {
+            (bot as? TelegramBotClient)?.sendTyping(pending.chatId)
+        }
         var reply = if (identityReply != null &&
             pending.photoFileId.isBlank() && pending.voiceFileId.isBlank()) {
             identityReply
@@ -460,37 +555,57 @@ object AgentEngine {
             // brain transcribe/analyse it, answer its content —
             // never «محتوى غير نصي» (آرام 2026-12-27).
             val botClient = bot as? TelegramBotClient
-            val bytes = botClient?.let {
-                runCatching { it.downloadPhoto(pending.voiceFileId) }.getOrNull()
-            }
+            val downloaded = botClient?.let {
+                runCatching { it.downloadPhoto(pending.voiceFileId) }
+            } ?: Result.failure(IllegalStateException("تنزيل الوسائط غير متاح بوضع الحساب الشخصي."))
+            val bytes = downloaded.getOrNull()
             if (bytes == null || bytes.isEmpty()) {
-                AppState.step(ctx, "وصلت بصمة من ${pending.senderName} وتعذر تنزيلها، أعيد المحاولة بالخلفية.")
-                return false
-            }
-            BrainClient.composeVoiceReply(ctx, pending.senderName, history,
-                bytes, isOwner).getOrNull()
-                ?: run {
-                    AppState.step(ctx, "تعذر سماع بصمة ${pending.senderName}، أعيد المحاولة بالخلفية.")
-                    return false
+                val (outcome, honest) = mediaFailure(ctx, pending, true,
+                    downloaded.exceptionOrNull()?.message
+                        ?: "البصمة وصلت فارغة من تيليغرام.")
+                if (honest == null) return outcome
+                honest
+            } else {
+                val composed = BrainClient.composeVoiceReply(
+                    ctx, pending.senderName, history, bytes, isOwner)
+                composed.getOrNull() ?: run {
+                    val (outcome, honest) = mediaFailure(ctx, pending, true,
+                        composed.exceptionOrNull()?.message
+                            ?: "تعذر تحليل البصمة.")
+                    if (honest == null) return outcome
+                    honest
                 }
+            }
         } else if (pending.photoFileId.isNotBlank()) {
             // Real vision: download the actual image and let the brain
             // analyse it in this person's context. Never claim to have
             // seen an image that was not downloaded and analysed.
             val botClient = bot as? TelegramBotClient
-            val bytes = botClient?.let {
-                runCatching { it.downloadPhoto(pending.photoFileId) }.getOrNull()
-            }
+            val downloaded = botClient?.let {
+                runCatching { it.downloadPhoto(pending.photoFileId) }
+            } ?: Result.failure(IllegalStateException("تنزيل الوسائط غير متاح بوضع الحساب الشخصي."))
+            val bytes = downloaded.getOrNull()
             if (bytes == null || bytes.isEmpty()) {
-                AppState.step(ctx, "وصلت صورة من ${pending.senderName} وتعذر تنزيلها، أعيد المحاولة بالخلفية.")
-                return false
-            }
-            BrainClient.composeImageReply(ctx, pending.senderName, history,
-                pending.text, bytes, isOwner).getOrNull()
-                ?: run {
-                    AppState.step(ctx, "تعذر تحليل صورة ${pending.senderName} بصرياً، أعيد المحاولة بالخلفية.")
-                    return false
+                val (outcome, honest) = mediaFailure(ctx, pending, false,
+                    downloaded.exceptionOrNull()?.message
+                        ?: "الصورة وصلت فارغة من تيليغرام.")
+                if (honest == null) return outcome
+                honest
+            } else {
+                val composed = BrainClient.composeImageReply(
+                    ctx, pending.senderName, history, pending.text, bytes, isOwner)
+                composed.getOrNull() ?: run {
+                    val (outcome, honest) = mediaFailure(ctx, pending, false,
+                        composed.exceptionOrNull()?.message
+                            ?: "تعذر تحليل الصورة.")
+                    if (honest == null) return outcome
+                    honest
                 }
+            }
+        } else if (pending.defendAram) {
+            BrainClient.composeReply(ctx, contract, pending.text, history,
+                identityNote + GroupDefensePolicy.DEFENSE_NOTE).getOrNull()
+                ?: GroupDefensePolicy.fallback(seed)
         } else if (OwnerFactsPolicy.asksForSecret(pending.text)) {
             "الأسرار والمفاتيح والتوكنات ما تنقال لأي أحد. غيرها اسأل وأجاوبك."
         } else if (isOwner) {
@@ -514,10 +629,18 @@ object AgentEngine {
         if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
             reply = OwnerFactsPolicy.directFactAnswer(pending.text, pending.messageId.toLongOrNull() ?: 0L)
         }
-        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
-            AppState.stopLatched.value) {
-            AppState.step(ctx, "تعذرت صياغة رد مناسب لـ${pending.senderName}، أعيد المحاولة بالخلفية.")
-            return false
+        if (AppState.stopLatched.value) return LaneOutcome.BLOCKED
+        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
+            if (pending.attempts + 1 < MediaPolicy.MAX_ATTEMPTS) {
+                BackgroundState.updatePending(ctx, pending.copy(
+                    attempts = pending.attempts + 1,
+                    nextRetryAtMs = System.currentTimeMillis() +
+                        MediaPolicy.backoffMs(pending.attempts)))
+                AppState.step(ctx, "تعذرت صياغة رد لـ${pending.senderName}، " +
+                    "محاولة ${pending.attempts + 1} من ${MediaPolicy.MAX_ATTEMPTS}.")
+                return LaneOutcome.RETRY_LATER
+            }
+            reply = "ما گدرت أجاوب هسه، العقل ما رد عليّ. دز رسالتك مرة ثانية بعد شوية."
         }
         // First conversation with this person only: introduce himself
         // once as آرام's personal assistant, never repeated after.
@@ -528,9 +651,10 @@ object AgentEngine {
         if (ReplyVarietyPolicy.tooSimilar(reply, lastOutgoing)) {
             reply = ReplyVarietyPolicy.devary(reply, seed)
         }
-        val firstConversation = personMemory.isBlank() &&
-            historyList.none { it.outgoing }
-        if (firstConversation && pending.chatKind == "private") {
+        val firstConversation = pending.chatKind == "private" &&
+            !SecretStore.introSent(ctx, pending.chatId) &&
+            personMemory.isBlank() && historyList.none { it.outgoing }
+        if (firstConversation) {
             reply = IntroPolicy.intro(
                 pending.messageId.toLongOrNull() ?: 0L) + "\n" + reply
         }
@@ -544,10 +668,21 @@ object AgentEngine {
             bot.sendReply(pending.chatId, pending.messageId, reply)
         else bot.sendText(pending.chatId, reply)
         if (sent.isFailure) {
-            AppState.step(ctx, "فشل رد البوت على ${pending.senderName}: " +
-                "${sent.exceptionOrNull()?.message} — أعيد المحاولة بالخلفية.")
-            return false
+            val why = sent.exceptionOrNull()?.message.orEmpty()
+            AppState.step(ctx, "فشل رد البوت على ${pending.senderName}: $why")
+            if (why.contains("Start") || why.contains("حظر") ||
+                pending.attempts + 1 >= MediaPolicy.MAX_ATTEMPTS) {
+                BackgroundState.removePending(ctx, pending.key)
+                return LaneOutcome.DONE
+            }
+            BackgroundState.updatePending(ctx, pending.copy(
+                attempts = pending.attempts + 1,
+                nextRetryAtMs = System.currentTimeMillis() +
+                    MediaPolicy.backoffMs(pending.attempts)))
+            return LaneOutcome.RETRY_LATER
         }
+        if (pending.chatKind == "private")
+            SecretStore.markIntroSent(ctx, pending.chatId)
         PersonMemory.remember(ctx, pending.chatId, pending.senderName,
             pending.text, reply)
         BackgroundState.removePending(ctx, pending.key)
@@ -557,7 +692,7 @@ object AgentEngine {
         startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: pending.senderName}")
         AppState.step(ctx, "رد البوت على ${chat?.title ?: pending.senderName} " +
             "— معرف الرسالة ${sent.getOrNull()}")
-        return true
+        return LaneOutcome.DONE
     }
 
     /**
@@ -569,30 +704,35 @@ object AgentEngine {
      */
     private suspend fun answerBatch(
         ctx: Context, bot: ChatProtocolClient, batch: List<PendingBotReply>,
-    ): Boolean {
-        if (AppState.stopLatched.value || batch.isEmpty()) return false
+    ): LaneOutcome {
+        if (AppState.stopLatched.value || batch.isEmpty())
+            return LaneOutcome.BLOCKED
         if (bot.loginState().stage != LoginStage.READY) {
             runCatching { bot.start() }
-            if (bot.loginState().stage != LoginStage.READY) return false
+            if (bot.loginState().stage != LoginStage.READY)
+                return LaneOutcome.BLOCKED
         }
-        val latest = batch.maxByOrNull { it.atMs } ?: return false
+        val latest = batch.maxByOrNull { it.atMs } ?: return LaneOutcome.BLOCKED
         (bot as? TelegramBotClient)?.let { bc ->
-            bc.sendTyping(latest.chatId)
             ReactionPolicy.reactionFor(latest.text)?.let { emoji ->
                 bc.react(latest.chatId, latest.messageId, emoji)
             }
         }
         val isOwner = latest.chatKind == "private" &&
-            SecretStore.claimBotOwnerNamed(ctx, latest.chatId, latest.senderName) &&
+            SecretStore.isRealAram(ctx, latest.chatId, latest.senderUsername) &&
             !SecretStore.identityAwaitingCode(ctx, latest.chatId)
+        val realFatima = latest.chatKind == "private" &&
+            SecretStore.isRealFatima(ctx, latest.chatId, latest.senderUsername)
         val isFatima = latest.chatKind == "private" &&
-            FatimaPolicy.isFatimaName(latest.senderName)
-        val fatimaVerified = isFatima &&
-            SecretStore.isVerifiedFatimaChat(ctx, latest.chatId)
+            (FatimaPolicy.isFatimaName(latest.senderName) || realFatima)
+        val fatimaVerified = realFatima || (isFatima &&
+            SecretStore.isVerifiedFatimaChat(ctx, latest.chatId))
         val chat = bot.chats().getOrNull()?.firstOrNull { it.id == latest.chatId }
         val historyList = bot.history(latest.chatId).getOrElse { emptyList() }
         val personMemory = PersonMemory.load(ctx, latest.chatId)
-        val history = (if (personMemory.isBlank()) "" else
+        val history = (if (isOwner || fatimaVerified)
+            DailyMemory.context(ctx) + "\n" else "") +
+            (if (personMemory.isBlank()) "" else
             "ذاكرة هذا الشخص وحده (لا تخلطها بغيره):\n$personMemory\n") +
             historyList.takeLast(16).joinToString("\n") {
                 (if (it.outgoing) "البوت: " else
@@ -609,10 +749,18 @@ object AgentEngine {
             isFatima -> FatimaPolicy.UNVERIFIED_NOTE
             else -> ""
         }
-        val genderNote = if (isOwner) "" else BrainClient.genderNote(
-            ctx, latest.chatId, latest.senderName,
-            batch.joinToString(" ") { it.text },
-            (bot as? TelegramBotClient)?.profilePhotoBytes(latest.senderId))
+        val genderNote = when {
+            isOwner -> ""
+            fatimaVerified ->
+                " الطرف الثاني فاطمة أنثى؛ خاطبها بضمائر المؤنث دائماً."
+            else -> withTimeoutOrNull(10_000L) {
+                BrainClient.genderNote(
+                    ctx, latest.chatId, latest.senderName,
+                    batch.joinToString(" ") { it.text },
+                    (bot as? TelegramBotClient)?.profilePhotoBytes(latest.senderId))
+            } ?: " جنس الطرف الثاني غير مؤكد؛ صياغة محايدة دون افتراض."
+        }
+        (bot as? TelegramBotClient)?.sendTyping(latest.chatId)
         val combined = BacklogPolicy.combinedText(batch)
         val contract = TaskContract("bot-batch-" + latest.key, combined,
             ConnectorId.TELEGRAM, person = chat?.title ?: latest.senderName,
@@ -632,10 +780,20 @@ object AgentEngine {
             reply = IdentityPolicy.whoAmIAnswer(
                 latest.senderName, latest.messageId.toLongOrNull() ?: 0L)
         }
-        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
-            AppState.stopLatched.value) {
-            AppState.step(ctx, "تعذرت صياغة الرد الجامع لـ${latest.senderName}، أعيد المحاولة بالخلفية.")
-            return false
+        if (AppState.stopLatched.value) return LaneOutcome.BLOCKED
+        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply)) {
+            if (latest.attempts + 1 < MediaPolicy.MAX_ATTEMPTS) {
+                batch.forEach { item ->
+                    BackgroundState.updatePending(ctx, item.copy(
+                        attempts = item.attempts + 1,
+                        nextRetryAtMs = System.currentTimeMillis() +
+                            MediaPolicy.backoffMs(item.attempts)))
+                }
+                AppState.step(ctx, "تعذرت صياغة الرد الجامع لـ${latest.senderName}، " +
+                    "محاولة ${latest.attempts + 1} من ${MediaPolicy.MAX_ATTEMPTS}.")
+                return LaneOutcome.RETRY_LATER
+            }
+            reply = "قريت رسائلك كلها، بس العقل ما رد عليّ هسه. دزلي وحدة منهن مرة ثانية بعد شوية."
         }
         reply = DialectPolicy.iraqize(reply)
         val lastOutgoingBatch = historyList.lastOrNull { it.outgoing }?.text
@@ -643,9 +801,10 @@ object AgentEngine {
             reply = ReplyVarietyPolicy.devary(
                 reply, latest.messageId.toLongOrNull() ?: 0L)
         }
-        val firstConversation = personMemory.isBlank() &&
-            historyList.none { it.outgoing }
-        if (firstConversation && latest.chatKind == "private") {
+        val firstConversation = latest.chatKind == "private" &&
+            !SecretStore.introSent(ctx, latest.chatId) &&
+            personMemory.isBlank() && historyList.none { it.outgoing }
+        if (firstConversation) {
             reply = IntroPolicy.intro(
                 latest.messageId.toLongOrNull() ?: 0L) + "\n" + reply
         }
@@ -654,10 +813,23 @@ object AgentEngine {
             bot.sendReply(latest.chatId, latest.messageId, reply)
         else bot.sendText(latest.chatId, reply)
         if (sent.isFailure) {
-            AppState.step(ctx, "فشل الرد الجامع على ${latest.senderName}: " +
-                "${sent.exceptionOrNull()?.message} — أعيد المحاولة بالخلفية.")
-            return false
+            val why = sent.exceptionOrNull()?.message.orEmpty()
+            AppState.step(ctx, "فشل الرد الجامع على ${latest.senderName}: $why")
+            if (why.contains("Start") || why.contains("حظر") ||
+                latest.attempts + 1 >= MediaPolicy.MAX_ATTEMPTS) {
+                batch.forEach { BackgroundState.removePending(ctx, it.key) }
+                return LaneOutcome.DONE
+            }
+            batch.forEach { item ->
+                BackgroundState.updatePending(ctx, item.copy(
+                    attempts = item.attempts + 1,
+                    nextRetryAtMs = System.currentTimeMillis() +
+                        MediaPolicy.backoffMs(item.attempts)))
+            }
+            return LaneOutcome.RETRY_LATER
         }
+        if (latest.chatKind == "private")
+            SecretStore.markIntroSent(ctx, latest.chatId)
         batch.forEach { p ->
             PersonMemory.remember(ctx, p.chatId, p.senderName, p.text, reply)
             BackgroundState.removePending(ctx, p.key)
@@ -668,7 +840,7 @@ object AgentEngine {
         startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: latest.senderName}")
         AppState.step(ctx, "رد جامع واحد على ${batch.size} رسالة من " +
             "${chat?.title ?: latest.senderName} — معرف الرسالة ${sent.getOrNull()}")
-        return true
+        return LaneOutcome.DONE
     }
 
     /**
@@ -1293,11 +1465,75 @@ object AgentEngine {
             }
         BackgroundAlarm.scheduleChain(app)
         drainAllPending(app)
+        // Living daily memory summary + proactive initiation ride
+        // the same heartbeat, throttled and off the reply path so
+        // the proven background ear is never slowed by them.
+        maybeDailyAndProactive(app)
         val persisted = BackgroundState.loadContract(app)
         if (BackgroundPolicy.shouldResumeContract(
                 persisted, AppState.stopLatched.value,
                 executeJob?.isActive == true)) {
             execute(app, persisted!!, resume = true)
+        }
+    }
+
+    @Volatile private var lastDailyProactiveCheckMs = 0L
+    private fun maybeDailyAndProactive(app: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastDailyProactiveCheckMs < 10 * 60_000L) return
+        lastDailyProactiveCheckMs = now
+        scope.launch {
+            runCatching { DailyMemory.maybeSummarize(app) }
+            runCatching { maybeProactive(app) }
+        }
+    }
+
+    /**
+     * Proactive initiation (آرام 2026-12-27): 60% daily chance each
+     * for the real فاطمة @angelfof and آرام @RO_GY, only to started
+     * private chats, smart from memory, evidence in the control
+     * room only after Telegram confirms the send.
+     */
+    private suspend fun maybeProactive(app: Context) {
+        if (AppState.stopLatched.value) return
+        if (SecretStore.telegramMode(app) != TelegramMode.BOT) return
+        val bc = clientFor(app, ConnectorId.TELEGRAM) as? TelegramBotClient
+            ?: return
+        if (bc.loginState().stage != LoginStage.READY) return
+        val now = System.currentTimeMillis()
+        for (chat in ProactiveRegistry.all(app)) {
+            if (!ProactivePolicy.shouldInitiate(
+                    chat.username, now, chat.lastIncomingMs,
+                    chat.lastProactiveMs, chat.unansweredProactive,
+                    chat.optedOut, started = true)) continue
+            val composed = BrainClient.composeProactive(
+                app, chat.name, chat.username,
+                PersonMemory.load(app, chat.chatId))
+            val text = composed.getOrNull()?.trim().orEmpty()
+            if (text.isBlank() || !ContractGuard.replyAllowed(text)) {
+                AppState.step(app, "تعذرت صياغة مبادرة لـ${chat.name} " +
+                    "(@${chat.username}): " +
+                    (composed.exceptionOrNull()?.message ?: "رد فارغ"))
+                continue
+            }
+            val clean = DialectPolicy.iraqize(text)
+            bc.sendTyping(chat.chatId)
+            val sent = bc.sendProactive(chat.chatId, clean)
+            if (sent.isSuccess) {
+                ProactiveRegistry.markInitiated(app, chat.chatId)
+                PersonMemory.remember(app, chat.chatId, chat.name,
+                    "[بادر إيرين بالرسالة]", clean)
+                DailyMemory.record(app, "مبادرة إيرين",
+                    "${chat.name} (@${chat.username})", clean)
+                AppState.step(app, "بادر إيرين برسالة إلى ${chat.name} " +
+                    "(@${chat.username}) — معرف الرسالة ${sent.getOrNull()}")
+            } else {
+                val why = sent.exceptionOrNull()?.message.orEmpty()
+                if (why.contains("Start") || why.contains("حظر"))
+                    ProactiveRegistry.markBlocked(app, chat.chatId)
+                AppState.step(app, "فشلت مبادرة إيرين إلى ${chat.name} " +
+                    "(@${chat.username}): $why")
+            }
         }
     }
 

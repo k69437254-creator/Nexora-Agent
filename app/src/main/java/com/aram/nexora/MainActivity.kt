@@ -942,6 +942,11 @@ fun MessageBubble(msg: ChatMessage) {
 
 private suspend fun handleOrder(ctx: android.content.Context, text: String) {
     AppState.addMessage(ctx, true, text)
+    // Living daily memory: آرام's own dashboard words are events.
+    runCatching {
+        DailyMemory.record(ctx, "آرام بلوحة التحكم", "آرام أويال", text,
+            correction = DailyMemoryPolicy.isCorrection(text))
+    }
     val connected = AppState.connectors.value.values
         .filter { it.phase == ConnectorPhase.CONNECTED }.map { it.id }
     val selected = IntentRouter.effectiveConnectors(AppState.selected.value, connected)
@@ -1700,13 +1705,58 @@ fun SettingsScreen() {
                 color = Muted, fontSize = 13.sp, lineHeight = 19.sp,
             )
             Spacer(Modifier.height(10.dp))
-            GhostButton("استثناء من توفير البطارية") {
-                backgroundStatus = runCatching {
-                    ctx.startActivity(Intent(
-                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:" + ctx.packageName)))
-                    "افتح الإعداد واسمح للتطبيق بالعمل دون تقييد بطارية."
-                }.getOrElse { "تعذر فتح إعداد البطارية من هنا." }
+            // Real battery-exemption state (آرام video 2026-12-27:
+            // the button looked dead because the exemption was
+            // already granted and Android showed no dialog). Granted
+            // is stated and the button disabled; not granted opens
+            // the allow dialog, then battery/app settings fallbacks.
+            var batteryGranted by remember {
+                mutableStateOf(runCatching {
+                    ctx.getSystemService(android.os.PowerManager::class.java)
+                        ?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+                }.getOrDefault(false))
+            }
+            val lifecycleOwner = ctx as? androidx.activity.ComponentActivity
+            androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                        batteryGranted = runCatching {
+                            ctx.getSystemService(android.os.PowerManager::class.java)
+                                ?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+                        }.getOrDefault(false)
+                    }
+                }
+                lifecycleOwner?.lifecycle?.addObserver(observer)
+                onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+            }
+            if (batteryGranted) {
+                Text("الاستثناء ممنوح — التطبيق يعمل دون تقييد بطارية.",
+                    color = Green, fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = {}, enabled = false,
+                    shape = RoundedCornerShape(16.dp)) {
+                    Text("استثناء من توفير البطارية", color = Muted,
+                        fontWeight = FontWeight.Bold)
+                }
+            } else {
+                GhostButton("استثناء من توفير البطارية") {
+                    backgroundStatus = runCatching {
+                        ctx.startActivity(Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + ctx.packageName)))
+                        "اسمح للتطبيق بالعمل دون تقييد بطارية."
+                    }.recoverCatching {
+                        ctx.startActivity(Intent(
+                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        "افتح إعدادات البطارية واسمح لـEREN AGENT."
+                    }.recoverCatching {
+                        ctx.startActivity(Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + ctx.packageName)))
+                        "من إعدادات التطبيق: البطارية، ثم دون تقييد."
+                    }.getOrElse { "تعذر فتح إعداد البطارية من هنا." }
+                }
             }
             if (backgroundStatus.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))
