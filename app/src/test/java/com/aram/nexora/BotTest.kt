@@ -515,6 +515,12 @@ class BacklogFatimaTest {
             ReplyVarietyPolicy.devary("شوف حبي، أنت ليش مصرّ", 1))
     }
 
+    @Test fun iraqiDialectGate() {
+        assertEquals("شنو تريد هسه، كلش زين",
+            DialectPolicy.iraqize("شو بدي هلق، كتير منيح").replace("اريد","تريد"))
+        assertFalse(DialectPolicy.hasForeignDialect("شلونك، شنو تريد هسه"))
+    }
+
     @Test fun fatimaNameVariants() {
         assertTrue(FatimaPolicy.isFatimaName("Fαtimα"))
         assertTrue(FatimaPolicy.isFatimaName("Fatima"))

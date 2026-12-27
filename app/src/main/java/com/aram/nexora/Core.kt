@@ -1458,6 +1458,35 @@ object ReplyVarietyPolicy {
 }
 
 /**
+ * Iraqi-only dialect gate (آرام 2026-12-27: Gulf/Levantine crept
+ * in). Checked before sending, not prompt wording alone: known
+ * Gulf/Levantine/Saudi/Syrian markers are rewritten to their
+ * Iraqi equivalents deterministically.
+ */
+object DialectPolicy {
+    private val replacements = listOf(
+        "يعطيك العافية" to "عاشت ايدك", "يعطيك العافيه" to "عاشت ايدك",
+        "هلا والله" to "هلا بيك", "وشلونك" to "شلونك", "ابشر" to "تدلل",
+        "أبشر" to "تدلل", "علشان" to "حتى", "عشان" to "حتى",
+        "كتير" to "كلش", "منيح" to "زين", "هلق" to "هسه",
+        "بدي" to "اريد", "هيك" to "هيج", "شو " to "شنو ",
+        "ليش هيك" to "ليش هيج", "ازيك" to "شلونك", "كده" to "هيج",
+        "دلوقتي" to "هسه", "عايز" to "اريد", "مش " to "مو ",
+        "لسا" to "بعد", "لسه" to "بعد", "وايد" to "كلش",
+        "يبغى" to "يريد", "ابغى" to "اريد",
+        "أبغى" to "اريد", "وش " to "شنو ", "ايش" to "شنو",
+        "إيش" to "شنو",
+    )
+    fun iraqize(text: String): String {
+        var r = text
+        replacements.forEach { (bad, good) -> r = r.replace(bad, good) }
+        return r
+    }
+    fun hasForeignDialect(text: String): Boolean =
+        replacements.any { it.first in text }
+}
+
+/**
  * Backlog answer (آرام 2026-12-27, superseding triage): when he
  * opened the app the bot attacked every accumulated message with a
  * separate reply, some duplicated — a defect. His order: ONE long

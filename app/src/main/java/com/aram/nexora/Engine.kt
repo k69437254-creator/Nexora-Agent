@@ -523,6 +523,7 @@ object AgentEngine {
         // once as آرام's personal assistant, never repeated after.
         // Similarity check before sending: no latched opener, no
         // verbatim duplicate of the previous reply.
+        reply = DialectPolicy.iraqize(reply)
         val lastOutgoing = historyList.lastOrNull { it.outgoing }?.text
         if (ReplyVarietyPolicy.tooSimilar(reply, lastOutgoing)) {
             reply = ReplyVarietyPolicy.devary(reply, seed)
@@ -636,6 +637,7 @@ object AgentEngine {
             AppState.step(ctx, "تعذرت صياغة الرد الجامع لـ${latest.senderName}، أعيد المحاولة بالخلفية.")
             return false
         }
+        reply = DialectPolicy.iraqize(reply)
         val lastOutgoingBatch = historyList.lastOrNull { it.outgoing }?.text
         if (ReplyVarietyPolicy.tooSimilar(reply, lastOutgoingBatch)) {
             reply = ReplyVarietyPolicy.devary(
