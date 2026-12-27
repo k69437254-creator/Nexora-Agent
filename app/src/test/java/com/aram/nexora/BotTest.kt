@@ -100,6 +100,10 @@ class BotTest {
     }
 
     @Test fun continuousBotConversationUntilStop() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) { continuousBotScenario() }
+    }
+
+    private suspend fun continuousBotScenario() = kotlinx.coroutines.coroutineScope {
         val t = FakeTransport(); val b = bot(t); b.start()
         b.processUpdate(update(1, 42, "سارة", "هلا"))
         var stopped = false

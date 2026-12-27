@@ -1,6 +1,5 @@
 package com.aram.nexora
 
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -22,7 +21,7 @@ class ProtocolTest {
         ),
     ) : ChatProtocolClient {
         val bus = ProtoEventBus()
-        override val events: Flow<ProtoEvent> = bus.events
+        override val events = bus.events
         val sent = mutableListOf<Pair<String, String>>()
         val photos = mutableListOf<Pair<String, String>>()
         private var nextId = 100L
@@ -112,6 +111,10 @@ class ProtocolTest {
     }
 
     @Test fun continuousRepliesSameChatUntilStop() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) { continuousScenario() }
+    }
+
+    private suspend fun continuousScenario() = kotlinx.coroutines.coroutineScope {
         val client = FakeClient()
         var stopped = false
         val contract = TaskContract("t", "رد على my fish واستمر وياه",
@@ -133,5 +136,47 @@ class ProtocolTest {
         client.arrive("1", "وين رحت؟")
         job.join()
         assertEquals(3, client.sent.size)
+    }
+
+    @Test fun guidanceAndPhotoEnterContinuousConversation() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) {
+            val client = FakeClient()
+            var stopped = false
+            val guidance = kotlinx.coroutines.flow.MutableSharedFlow<Guidance>(extraBufferCapacity = 8)
+            val contract = TaskContract("t", "راسل my fish واحكيله عن برشلونة",
+                ConnectorId.TELEGRAM, person = "my fish", action = AgentAction.MESSAGE,
+                continuous = true, topic = "برشلونة")
+            val exec = ConversationExecutor(client,
+                composeReply = { _, last, _ -> Result.success("رد: $last") },
+                isStopped = { stopped }, guidance = guidance)
+            val job = launch { try { exec.execute(contract) } catch (e: ConversationStopped) {} }
+            while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
+            guidance.emit(Guidance("اسأله عن المباراة"))
+            while (client.sent.size < 2) kotlinx.coroutines.delay(10)
+            guidance.emit(Guidance("", "content://photo/1", "photo.jpg"))
+            while (client.photos.isEmpty()) kotlinx.coroutines.delay(10)
+            client.arrive("1", "تمام")
+            while (client.sent.size < 3) kotlinx.coroutines.delay(10)
+            assertEquals("1" to "content://photo/1", client.photos.first())
+            stopped = true; job.join()
+        }
+    }
+
+    @Test fun stopEndsSilentContinuousConversation() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) {
+            val client = FakeClient()
+            var stopped = false
+            val contract = TaskContract("t", "رد على my fish واستمر وياه",
+                ConnectorId.TELEGRAM, person = "my fish",
+                action = AgentAction.REPLY_PERSON, continuous = true, openInbox = true)
+            val job = launch {
+                try { executor(client) { stopped }.execute(contract) }
+                catch (e: ConversationStopped) { /* expected */ }
+            }
+            while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
+            stopped = true
+            job.join()
+            assertEquals(1, client.sent.size)
+        }
     }
 }

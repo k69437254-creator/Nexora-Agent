@@ -1,12 +1,14 @@
 package com.aram.nexora
 
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Background protocol layer (EREN AGENT 2.0). آرام's fixed condition:
@@ -56,7 +58,7 @@ sealed interface ProtoEvent {
 /** One background chat protocol (Telegram TDLib, WhatsApp linked device). */
 interface ChatProtocolClient {
     val connector: ConnectorId
-    val events: Flow<ProtoEvent>
+    val events: SharedFlow<ProtoEvent>
     fun loginState(): LoginState
     /** Start the client (idempotent). Returns the resulting login state. */
     suspend fun start(): LoginState
@@ -86,7 +88,7 @@ class ConversationExecutor(
     private val onStep: (String) -> Unit = {},
     private val onSurface: (chat: ProtoChat?, messages: List<ProtoMessage>) -> Unit = { _, _ -> },
     private val isStopped: () -> Boolean = { false },
-    private val guidance: Flow<Guidance> = emptyFlow(),
+    private val guidance: SharedFlow<Guidance> = MutableSharedFlow(),
     private val isOwnerChat: (String) -> Boolean = { false },
     private val composeOwnerReply: suspend (contract: TaskContract, last: String, history: String) -> Result<String> = composeReply,
 ) {
@@ -126,7 +128,43 @@ class ConversationExecutor(
         if (isOwnerChat(chat.id)) composeOwnerReply(contract, last, history)
         else composeReply(contract, last, history)
 
-    suspend fun execute(contract: TaskContract): Outcome {
+    /**
+     * Subscription handshake BEFORE anything is sent: a continuous
+     * conversation subscribes to protocol events and owner guidance
+     * first and buffers them, so a reply (or guidance/photo) arriving
+     * immediately after the first message can never be lost to a
+     * not-yet-registered collector. That lost-event race stalled the
+     * conversation forever (and hung CI); it is fixed at the root.
+     */
+    suspend fun execute(contract: TaskContract): Outcome = coroutineScope {
+        val incoming = Channel<Any>(64)
+        val collectors = if (contract.continuous) {
+            val eventsReady = CompletableDeferred<Unit>()
+            val guidanceReady = CompletableDeferred<Unit>()
+            val jobs = listOf(
+                launch {
+                    client.events.onSubscription { eventsReady.complete(Unit) }
+                        .collect { incoming.send(it) }
+                },
+                launch {
+                    guidance.onSubscription { guidanceReady.complete(Unit) }
+                        .collect { incoming.send(it) }
+                },
+            )
+            eventsReady.await(); guidanceReady.await()
+            jobs
+        } else emptyList()
+        try {
+            executeInternal(contract, incoming)
+        } finally {
+            collectors.forEach { it.cancel() }
+        }
+    }
+
+    private suspend fun executeInternal(
+        contract: TaskContract,
+        incoming: Channel<Any>,
+    ): Outcome {
         val login = client.loginState()
         if (login.stage != LoginStage.READY) {
             return Outcome(false, failure = login.detail.ifBlank {
@@ -188,12 +226,15 @@ class ConversationExecutor(
         // Stay in this same conversation, answering each new incoming
         // message until آرام stops the work. No switching, ever.
         onStep("أبقى بمحادثة ${chat.title} وأرد كل ما يجاوب، حتى تقول توقف.")
-        var lastSeenId = history.maxOfOrNull { it.atMs } ?: 0L
-        coroutineScope {
-        val incoming = Channel<Any>(64)
-        launch { client.events.collect { incoming.send(it) } }
-        launch { guidance.collect { incoming.send(it) } }
-        for (item in incoming) {
+        // Dedupe by real message id (history + handled), never by
+        // timestamp: two replies in the same millisecond both count,
+        // and a buffered event already in history is not answered twice.
+        val seenIds = history.mapTo(HashSet()) { it.id }
+        while (true) {
+            if (isStopped()) throw ConversationStopped()
+            // Poll the stop latch: «توقف» ends the conversation at
+            // once even while the person stays silent.
+            val item = withTimeoutOrNull(500) { incoming.receive() } ?: continue
             if (isStopped()) throw ConversationStopped()
             if (item is Guidance) {
                 // آرام directs mid-conversation: say this / send this image,
@@ -225,8 +266,7 @@ class ConversationExecutor(
             val event = item as ProtoEvent
             if (event is ProtoEvent.MessageArrived) {
                 val msg = event.message
-                if (msg.chatId != chat.id || msg.outgoing || msg.atMs <= lastSeenId) continue
-                lastSeenId = msg.atMs
+                if (msg.chatId != chat.id || msg.outgoing || !seenIds.add(msg.id)) continue
                 onStep("وصل رد من ${chat.title}: ${msg.text.take(80)}")
                 val recent = client.history(chat.id).getOrElse { history + msg }
                 onSurface(chat, recent)
@@ -244,7 +284,7 @@ class ConversationExecutor(
                 onSurface(chat, client.history(chat.id).getOrElse { recent })
             }
         }
-        }
+        @Suppress("UNREACHABLE_CODE")
         return Outcome(true, chat, sent)
     }
 
@@ -259,6 +299,6 @@ class ConversationStopped : Exception("stopped")
 /** Shared event bus helper for protocol clients. */
 class ProtoEventBus {
     private val flow = MutableSharedFlow<ProtoEvent>(extraBufferCapacity = 128)
-    val events: Flow<ProtoEvent> = flow.asSharedFlow()
+    val events: SharedFlow<ProtoEvent> = flow.asSharedFlow()
     fun emit(event: ProtoEvent) { flow.tryEmit(event) }
 }
