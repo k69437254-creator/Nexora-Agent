@@ -346,7 +346,10 @@ object AgentEngine {
         var identityReply: String? = null
         val awaitingCode = SecretStore.identityAwaitingCode(ctx, pending.chatId)
         when {
-            awaitingCode && IdentityPolicy.codeMatches(pending.text) -> {
+            // Correct code proves always, whatever wrong attempts
+            // preceded it; no final lock (آرام 2026-12-27).
+            pending.chatKind == "private" &&
+                IdentityPolicy.codeMatches(pending.text) -> {
                 SecretStore.markVerifiedOwnerChat(ctx, pending.chatId)
                 SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
                 identityReply = listOf(
@@ -356,8 +359,9 @@ object AgentEngine {
                 )[(((seed % 3) + 3) % 3).toInt()]
             }
             awaitingCode && IdentityPolicy.hasDigits(pending.text) -> {
-                SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
-                identityReply = "الشفرة غلط. إذن ما أعاملك كآرام، وأجاوبك حسب اسم حسابك فقط."
+                // Wrong attempt never locks: stay awaiting so the
+                // correct code still proves him next message.
+                identityReply = "الشفرة غلط. جرّب الصحيحة، ما أقفل عليك."
             }
             IdentityPolicy.deniesBeingOwner(pending.text) ||
                 (IdentityPolicy.claimsToBeOwner(pending.text) &&
