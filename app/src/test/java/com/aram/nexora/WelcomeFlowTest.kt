@@ -20,7 +20,7 @@ class WelcomeFlowTest {
     }
 
     @Test
-    fun autoEnterDelayIsAboutTwoSeconds() {
-        assertEquals(2_000L, WelcomeFlow.AUTO_ENTER_DELAY_MS)
+    fun autoEnterDelayIsFiveSeconds() {
+        assertEquals(5_000L, WelcomeFlow.AUTO_ENTER_DELAY_MS)
     }
 }

@@ -8,7 +8,7 @@ package com.aram.nexora
  * خانة الرمز وزر الربط كما كانت.
  */
 object WelcomeFlow {
-    const val AUTO_ENTER_DELAY_MS = 2_000L
+    const val AUTO_ENTER_DELAY_MS = 5_000L
 
     enum class Screen { WELCOME_AUTO_ENTER, PAIRING_FORM }
 

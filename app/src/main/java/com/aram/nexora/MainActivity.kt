@@ -5,6 +5,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -235,12 +239,10 @@ private fun ErenMonitorApp() {
                     },
                 )
             }
-            !welcomed -> {
-                // شاشة الترحيب الدائمة عند كل فتح: برمز محفوظ لا خانة
-                // ولا زر، انتقال تلقائي بعد لحظة أو بلمسة؛ وبلا رمز
-                // تظهر الخانة والزر كما كانت.
+            current == null -> {
+                // بلا رمز: خانة الاقتران وزرها، ولا انتقال تلقائي.
                 WelcomeScreen(
-                    savedCode = current,
+                    savedCode = null,
                     onEnter = { welcomed = true },
                     onSubmit = { normalized ->
                         PairingStore.save(context, normalized)
@@ -249,8 +251,44 @@ private fun ErenMonitorApp() {
                     },
                 )
             }
-            current != null -> {
+            else -> {
+                // الغرفة تتصل خلف الترحيب، وبعد 5 ثوانٍ كاملة (أو لمسة)
+                // يتلاشى الترحيب كاشفاً الشاشة الرئيسية.
                 MonitorRoom(code = current, onChangeCode = { changingCode = true })
+                AnimatedVisibility(
+                    visible = !welcomed,
+                    enter = fadeIn(animationSpec = tween(450)),
+                    exit = fadeOut(animationSpec = tween(750)),
+                ) {
+                    Box(Modifier.fillMaxSize()) {
+                        Image(
+                            painter = painterResource(R.drawable.eren_background),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        Box(
+                            Modifier.fillMaxSize().background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color(0xFF16060A).copy(alpha = 0.82f),
+                                        Bg2.copy(alpha = 0.90f),
+                                        Bg.copy(alpha = 0.96f),
+                                    )
+                                )
+                            )
+                        )
+                        WelcomeScreen(
+                            savedCode = current,
+                            onEnter = { welcomed = true },
+                            onSubmit = { normalized ->
+                                PairingStore.save(context, normalized)
+                                code = normalized
+                                welcomed = true
+                            },
+                        )
+                    }
+                }
             }
         }
     }
