@@ -17,8 +17,13 @@ class EventStore {
     @Synchronized fun add(event: MonitorEvent): Boolean {
         if (event.id.isNotEmpty() && byId.containsKey(event.id)) {
             val old = byId[event.id]!!
-            if (old.avatar.isEmpty() && event.avatar.isNotEmpty()) {
-                byId[event.id] = event
+            if ((old.avatar.isEmpty() && event.avatar.isNotEmpty()) ||
+                (old.media.isEmpty() && event.media.isNotEmpty())) {
+                byId[event.id] = event.copy(
+                    avatar = event.avatar.ifEmpty { old.avatar },
+                    media = event.media.ifEmpty { old.media },
+                    mediaType = event.mediaType.ifEmpty { old.mediaType },
+                )
             }
             return false
         }

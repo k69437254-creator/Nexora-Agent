@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- EREN AGENT 2.9.4: غرفة مراقبة فقط. البوت يعيش على الخادم؛
+    <!-- EREN AGENT 2.9.5: غرفة مراقبة فقط. البوت يعيش على الخادم؛
          التطبيق يتصل بقناة المراقبة المشفّرة (MQTT/TLS) بوسيطين،
          وخدمة أمامية خفيفة للإشعارات والبث بالخلفية، بلا توكن بوت. -->
     <uses-permission android:name="android.permission.INTERNET" />

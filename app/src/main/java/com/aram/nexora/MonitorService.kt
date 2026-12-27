@@ -186,7 +186,15 @@ class MonitorService : Service(), MonitorConnection.Listener {
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(event.who.ifBlank { "رسالة لإيرين" })
+            .setContentTitle(
+                when {
+                    event.text.contains("صورة واردة") ->
+                        "صورة من " + event.who.ifBlank { "مرسل" }
+                    event.text.contains("بصمة") ->
+                        "بصمة من " + event.who.ifBlank { "مرسل" }
+                    else -> event.who.ifBlank { "رسالة لإيرين" }
+                }
+            )
             .setContentText(event.text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(event.text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)

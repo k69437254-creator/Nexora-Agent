@@ -769,6 +769,14 @@ private fun EventBubble(event: MonitorEvent) {
                         Text(it, color = Muted.copy(alpha = 0.85f), fontSize = 11.sp)
                     }
                 }
+                if (event.media.isNotEmpty() && event.mediaType == "image") {
+                    Spacer(Modifier.height(6.dp))
+                    MediaImage(event)
+                }
+                if (event.media.isNotEmpty() && event.mediaType == "audio") {
+                    Spacer(Modifier.height(6.dp))
+                    MediaAudio(event)
+                }
                 if (event.text.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 23.sp)
@@ -879,4 +887,122 @@ private fun BatteryPill() {
             }
             .padding(horizontal = 8.dp, vertical = 5.dp),
     )
+}
+
+/** صورة بالمحادثة: مصغرة فخمة، والضغط يفتحها كاملة. */
+@Composable
+private fun MediaImage(event: MonitorEvent) {
+    var full by remember(event.id) { mutableStateOf(false) }
+    val bitmap = remember(event.media) {
+        runCatching {
+            val bytes = android.util.Base64.decode(event.media, android.util.Base64.DEFAULT)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?.asImageBitmap()
+        }.getOrNull()
+    } ?: return
+    Image(
+        bitmap = bitmap,
+        contentDescription = "صورة من " + event.who,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxWidth().height(210.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .border(0.8.dp, Gold.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            .clickable { full = true },
+    )
+    if (full) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { full = false }) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "صورة كاملة",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { full = false },
+            )
+        }
+    }
+}
+
+/** بصمة بالمحادثة: مشغل ومدة وموجة، تشغيل/إيقاف بضغطة. */
+@Composable
+private fun MediaAudio(event: MonitorEvent) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var playing by remember(event.id) { mutableStateOf(false) }
+    var progress by remember(event.id) { mutableStateOf(0f) }
+    val player = remember(event.id) { android.media.MediaPlayer() }
+    DisposableEffect(event.id) {
+        onDispose { runCatching { player.stop() }; runCatching { player.release() } }
+    }
+    LaunchedEffect(playing) {
+        while (playing) {
+            val dur = runCatching { player.duration }.getOrDefault(0)
+            val pos = runCatching { player.currentPosition }.getOrDefault(0)
+            if (dur > 0) progress = pos.toFloat() / dur
+            if (dur > 0 && pos >= dur - 150) { playing = false; progress = 0f }
+            delay(200)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(Bg2.copy(alpha = 0.75f))
+            .border(0.8.dp, Gold.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(38.dp).clip(CircleShape)
+                .background(Brush.horizontalGradient(listOf(Crimson, Color(0xFF7A5A1E))))
+                .clickable {
+                    if (playing) {
+                        runCatching { player.pause() }; playing = false
+                    } else {
+                        runCatching {
+                            if (progress == 0f) {
+                                val bytes = android.util.Base64.decode(
+                                    event.media, android.util.Base64.DEFAULT)
+                                val file = java.io.File(
+                                    context.cacheDir, "voice-" + event.id.hashCode() + ".ogg")
+                                file.writeBytes(bytes)
+                                player.reset()
+                                player.setDataSource(file.absolutePath)
+                                player.prepare()
+                                player.setOnCompletionListener {
+                                    playing = false; progress = 0f
+                                }
+                            }
+                            player.start(); playing = true
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (playing) "❚❚" else "▶", color = Ivory, fontSize = 15.sp,
+                fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(10.dp))
+        // موجة صوتية من بصمة البيانات نفسها، تتقدم مع التشغيل.
+        Row(
+            Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            val seed = event.media.hashCode()
+            repeat(28) { i ->
+                val h = 6 + kotlin.math.abs((seed shr (i % 24)) + i * 7) % 20
+                Box(
+                    Modifier.width(3.dp).height(h.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(
+                            if (i / 28f <= progress) GoldBright
+                            else Muted.copy(alpha = 0.55f)
+                        )
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (event.duration > 0) "%d:%02d".format(
+                event.duration / 60, event.duration % 60) else "بصمة",
+            color = Muted, fontSize = 12.sp,
+        )
+    }
 }

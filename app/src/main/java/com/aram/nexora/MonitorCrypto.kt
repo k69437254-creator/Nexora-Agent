@@ -167,6 +167,9 @@ data class MonitorEvent(
     val who: String,
     val text: String,
     val avatar: String = "",
+    val mediaType: String = "",
+    val media: String = "",
+    val duration: Int = 0,
 )
 
 object MonitorProtocol {
@@ -208,6 +211,9 @@ object MonitorProtocol {
             who = obj.optString("who"),
             text = text,
             avatar = obj.optString("avatar"),
+            mediaType = obj.optString("media_type"),
+            media = obj.optString("media"),
+            duration = obj.optInt("duration", 0),
         )
     }
 
