@@ -15,7 +15,13 @@ object NotificationGate {
 class EventStore {
     private val byId = LinkedHashMap<String, MonitorEvent>()
     @Synchronized fun add(event: MonitorEvent): Boolean {
-        if (event.id.isNotEmpty() && byId.containsKey(event.id)) return false
+        if (event.id.isNotEmpty() && byId.containsKey(event.id)) {
+            val old = byId[event.id]!!
+            if (old.avatar.isEmpty() && event.avatar.isNotEmpty()) {
+                byId[event.id] = event
+            }
+            return false
+        }
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
         while (byId.size > 500) byId.remove(byId.keys.first())
         return true

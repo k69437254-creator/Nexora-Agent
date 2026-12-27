@@ -166,6 +166,7 @@ data class MonitorEvent(
     val kind: String,
     val who: String,
     val text: String,
+    val avatar: String = "",
 )
 
 object MonitorProtocol {
@@ -206,6 +207,7 @@ object MonitorProtocol {
             kind = obj.optString("kind"),
             who = obj.optString("who"),
             text = text,
+            avatar = obj.optString("avatar"),
         )
     }
 

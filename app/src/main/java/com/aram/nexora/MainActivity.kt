@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -96,7 +97,7 @@ private val Red = Color(0xFFE11D2E)
 private val Crimson = Color(0xFF8F0F1D)
 
 /**
- * EREN AGENT 2.9.2 — غرفة مراقبة فقط، بشاشة ترحيب دائمة.
+ * EREN AGENT 2.9.3 — غرفة مراقبة فقط، بشاشة ترحيب دائمة.
  *
  * البوت يعيش على الخادم ويعمل هناك بلا انقطاع؛ هذا التطبيق لا يحمل
  * توكن بوت ولا مفاتيح عقل ولا خدمة خلفية ولا Tor، ولا يقطع اتصال
@@ -711,60 +712,106 @@ private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun EventBubble(event: MonitorEvent) {
-    val isEren = event.who.contains("إيرين") || event.who.contains("ايرين") ||
-        event.who.equals("EREN", ignoreCase = true) ||
-        event.kind.contains("eren", ignoreCase = true) ||
-        event.kind.contains("reply", ignoreCase = true)
-    val isSystem = event.kind.equals("system", ignoreCase = true) ||
-        event.kind.equals("status", ignoreCase = true)
-
+    val isEren = event.kind in setOf("reply", "voice", "photo", "command_result") ||
+        event.who == "إيرين"
+    val isSystem = event.kind == "system" || event.kind == "status"
     if (isSystem) {
         Text(
-            event.text,
-            color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center,
+            event.text, color = Muted, fontSize = 12.sp,
+            textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
         )
         return
     }
-
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isEren) Arrangement.Start else Arrangement.End,
+    var visible by remember(event.id) { mutableStateOf(false) }
+    LaunchedEffect(event.id) { visible = true }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = tween(350)),
     ) {
-        Column(
-            Modifier.fillMaxWidth(0.88f)
-                .clip(RoundedCornerShape(18.dp))
-                .background(
-                    if (isEren) {
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF2A0D14), Color(0xFF160A10))
-                        )
-                    } else {
-                        Brush.verticalGradient(listOf(Panel2, Panel))
-                    }
-                )
-                .border(
-                    0.8.dp,
-                    if (isEren) Crimson.copy(alpha = 0.8f) else Line.copy(alpha = 0.7f),
-                    RoundedCornerShape(18.dp),
-                )
-                .padding(horizontal = 13.dp, vertical = 9.dp)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = if (isEren) Arrangement.Start else Arrangement.End,
+            verticalAlignment = Alignment.Top,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    event.who.ifEmpty { if (isEren) "إيرين" else "محادثة" },
-                    color = if (isEren) GoldBright else Gold,
-                    fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.weight(1f))
-                formatTime(event.ts)?.let {
-                    Text(it, color = Muted.copy(alpha = 0.8f), fontSize = 11.sp)
+            if (isEren) {
+                AvatarCircle(event, isEren = true)
+                Spacer(Modifier.width(8.dp))
+            }
+            Column(
+                Modifier.fillMaxWidth(0.82f)
+                    .clip(RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp))
+                    .background(
+                        if (isEren) Brush.verticalGradient(
+                            listOf(Color(0xE63A0E18), Color(0xE61A0810))
+                        ) else Brush.verticalGradient(
+                            listOf(Color(0xE6262229), Color(0xE6141218))
+                        )
+                    )
+                    .border(
+                        0.9.dp,
+                        if (isEren) Gold.copy(alpha = 0.55f)
+                        else Line.copy(alpha = 0.9f),
+                        RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp),
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        event.who.ifEmpty { if (isEren) "إيرين" else "محادثة" },
+                        color = if (isEren) GoldBright else Gold,
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    formatTime(event.ts)?.let {
+                        Text(it, color = Muted.copy(alpha = 0.85f), fontSize = 11.sp)
+                    }
+                }
+                if (event.text.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 23.sp)
                 }
             }
-            if (event.text.isNotEmpty()) {
-                Spacer(Modifier.height(3.dp))
-                Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 22.sp)
+            if (!isEren) {
+                Spacer(Modifier.width(8.dp))
+                AvatarCircle(event, isEren = false)
             }
+        }
+    }
+}
+
+@Composable
+private fun AvatarCircle(event: MonitorEvent, isEren: Boolean) {
+    val bitmap = remember(event.avatar) {
+        if (event.avatar.isEmpty()) null else runCatching {
+            val bytes = android.util.Base64.decode(event.avatar, android.util.Base64.DEFAULT)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?.asImageBitmap()
+        }.getOrNull()
+    }
+    Box(
+        Modifier.size(40.dp).clip(CircleShape)
+            .background(Brush.verticalGradient(listOf(Panel2, Bg2)))
+            .border(1.2.dp, Gold.copy(alpha = 0.8f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            isEren -> Image(
+                painter = painterResource(R.drawable.eren_icon),
+                contentDescription = "إيرين",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            bitmap != null -> Image(
+                bitmap = bitmap,
+                contentDescription = event.who,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            else -> Text(
+                event.who.trim().firstOrNull()?.toString() ?: "؟",
+                color = GoldBright, fontSize = 17.sp, fontWeight = FontWeight.Black,
+            )
         }
     }
 }
