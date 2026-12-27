@@ -711,6 +711,11 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                                             LatestScroll.targetIndex(events.size),
                                             LatestScroll.TARGET_OFFSET,
                                         )
+                                        kotlinx.coroutines.delay(250)
+                                        listState.scrollToItem(
+                                            LatestScroll.targetIndex(events.size),
+                                            LatestScroll.TARGET_OFFSET,
+                                        )
                                     }
                                 },
                             contentAlignment = Alignment.Center,
@@ -881,8 +886,15 @@ private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
                     Spacer(Modifier.height(6.dp))
                     MediaAudio(event)
                 }
-                // البصمة مشغل فقط: ممنوع يظهر نصها/تفريغها معها.
-                if (event.text.isNotEmpty() && event.mediaType != "audio") {
+                if (event.media.isNotEmpty() &&
+                    (event.mediaType == "sticker" || event.mediaType == "animation")) {
+                    Spacer(Modifier.height(6.dp))
+                    MediaSticker(event)
+                }
+                // البصمة والملصق والمتحرك بلا نص وصفي معها.
+                if (event.text.isNotEmpty() && event.mediaType != "audio" &&
+                    event.mediaType != "sticker" && event.mediaType != "animation" &&
+                    !(event.media.isNotEmpty() && event.text.trimStart().startsWith("["))) {
                     Spacer(Modifier.height(4.dp))
                     Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 23.sp)
                 }
@@ -975,6 +987,43 @@ private fun MediaImage(event: MonitorEvent) {
             )
         }
     }
+}
+
+/** ملصق/متحرك بصورته الحقيقية، والمتحرك يشتغل فعلاً. */
+@Composable
+private fun MediaSticker(event: MonitorEvent) {
+    val bytes = remember(event.media) {
+        runCatching {
+            android.util.Base64.decode(event.media, android.util.Base64.DEFAULT)
+        }.getOrNull()
+    } ?: return
+    androidx.compose.ui.viewinterop.AndroidView(
+        factory = { ctx ->
+            android.widget.ImageView(ctx).apply {
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
+            }
+        },
+        update = { view ->
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    val source = android.graphics.ImageDecoder.createSource(
+                        java.nio.ByteBuffer.wrap(bytes))
+                    val drawable = android.graphics.ImageDecoder.decodeDrawable(source)
+                    view.setImageDrawable(drawable)
+                    (drawable as? android.graphics.drawable.AnimatedImageDrawable)
+                        ?.apply { repeatCount =
+                            android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
+                            start() }
+                } else {
+                    view.setImageBitmap(
+                        android.graphics.BitmapFactory.decodeByteArray(
+                            bytes, 0, bytes.size))
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth().height(200.dp),
+    )
 }
 
 /** بصمة بالمحادثة: مشغل ومدة وموجة، تشغيل/إيقاف بضغطة. */
