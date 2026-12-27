@@ -58,6 +58,8 @@ data class ProtoMessage(
     val replyToAutomaticForward: Boolean = false,
     /** Telegram user id of the sender (profile photo / gender cues). */
     val senderId: String = "",
+    /** Telegram voice/audio file_id when the message is a voice note. */
+    val voiceFileId: String = "",
 )
 
 sealed interface ProtoEvent {

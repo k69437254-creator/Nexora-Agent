@@ -505,6 +505,16 @@ class BacklogFatimaTest {
         assertEquals(listOf("1", "4"), normal.map { it.messageId })
     }
 
+    @Test fun replyVarietyNoLatchedOpener() {
+        assertTrue(ReplyVarietyPolicy.tooSimilar(
+            "شوف حبي، أنت ليش مصرّ", "شوف، وين رحت"))
+        assertTrue(ReplyVarietyPolicy.tooSimilar("تمام", "تمام"))
+        assertFalse(ReplyVarietyPolicy.tooSimilar(
+            "شوف هاي السالفة", "وينك هسه"))
+        assertEquals("أنت ليش مصرّ",
+            ReplyVarietyPolicy.devary("شوف حبي، أنت ليش مصرّ", 1))
+    }
+
     @Test fun fatimaNameVariants() {
         assertTrue(FatimaPolicy.isFatimaName("Fαtimα"))
         assertTrue(FatimaPolicy.isFatimaName("Fatima"))

@@ -842,6 +842,7 @@ data class PendingBotReply(
     val atMs: Long = 0L,
     val photoFileId: String = "",
     val senderId: String = "",
+    val voiceFileId: String = "",
 ) {
     val key: String get() = "$chatId:$messageId"
 }
@@ -917,8 +918,15 @@ object IdentityPolicy {
     private val ownerAccountNames = setOf("aram", "arαm", "aram aoyal")
 
     fun isOwnerAccountName(senderName: String): Boolean {
-        val n = senderName.trim().lowercase().replace(Regex("\\s+"), " ")
-        return n in ownerAccountNames
+        // آرام's own accounts, exactly as he named them: Aram,
+        // Arαm, Aram Aoyal — symbols/spacing around the name do
+        // not un-prove it (آرام 2026-12-27: «هيج اسم حسابك مو آرام»
+        // to Aram Aoyal was wrong).
+        if (senderName.any { it.isDigit() }) return false
+        val n = senderName.lowercase()
+            .replace(Regex("[^a-zα\\u0600-\\u06FF ]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        return n in ownerAccountNames || "aram aoyal" in n
     }
 
     /** The person's own name, only when it has clear Arabic/English letters. */
@@ -1332,7 +1340,7 @@ object StateCodec {
 
     fun encodePending(items: List<PendingBotReply>): String = items.joinToString("\n") {
         listOf(it.chatId, it.messageId, it.senderName, it.text, it.chatKind,
-            it.atMs.toString(), it.photoFileId, it.senderId)
+            it.atMs.toString(), it.photoFileId, it.senderId, it.voiceFileId)
             .joinToString("\t") { f -> esc(f) }
     }
 
@@ -1343,7 +1351,8 @@ object StateCodec {
                 unesc(p[0]), unesc(p[1]), unesc(p[2]), unesc(p[3]), unesc(p[4]),
                 unesc(p[5]).toLongOrNull() ?: 0L,
                 if (p.size > 6) unesc(p[6]) else "",
-                if (p.size > 7) unesc(p[7]) else "")
+                if (p.size > 7) unesc(p[7]) else "",
+                if (p.size > 8) unesc(p[8]) else "")
         }.toList()
 }
 
@@ -1414,6 +1423,41 @@ object FatimaPolicy {
 }
 
 /**
+ * Reply variety guard (آرام 2026-12-27): latched on «شوف» every
+ * reply and sent «تمام» twice verbatim. «شوف» itself is fine —
+ * no total ban — but the same opener/template as the previous
+ * reply, or an exact duplicate, is checked before sending and
+ * de-varied deterministically.
+ */
+object ReplyVarietyPolicy {
+    fun opener(text: String): String =
+        ContractGuard.normalize(text.trim().trimStart('«', '"', ' '))
+            .split(Regex("\\s+")).firstOrNull().orEmpty()
+            .trim(',', '،', '.', ':', '!', '؟')
+
+    fun tooSimilar(reply: String, previous: String?): Boolean {
+        if (previous.isNullOrBlank() || reply.isBlank()) return false
+        if (ContractGuard.normalize(reply) ==
+            ContractGuard.normalize(previous)) return true
+        val o = opener(reply)
+        return o.isNotBlank() && o == opener(previous) &&
+            o in setOf("شوف", "تمام", "هلا", "اسمع", "زين")
+    }
+
+    /** Strip a latched opener; rotate a bare duplicate opener. */
+    fun devary(reply: String, seed: Long): String {
+        var r = reply.trim()
+        r = r.replace(Regex("^(شوف|اسمع)(\\s+حبي)?\\s*[،,:]?\\s*"), "")
+        if (r.isBlank()) r = reply.trim()
+        if (opener(r) == "تمام") {
+            val alt = listOf("زين", "حاضر", "ماشي", "تماماً")[(((seed % 4) + 4) % 4).toInt()]
+            r = alt + r.removePrefix("تمام")
+        }
+        return r.replaceFirstChar { it.uppercase() }
+    }
+}
+
+/**
  * Backlog answer (آرام 2026-12-27, superseding triage): when he
  * opened the app the bot attacked every accumulated message with a
  * separate reply, some duplicated — a defect. His order: ONE long
@@ -1428,7 +1472,7 @@ object FatimaPolicy {
 object BacklogPolicy {
     /** Needs its own act, never folded into the combined message. */
     fun isSpecial(p: PendingBotReply): Boolean =
-        p.photoFileId.isNotBlank() ||
+        p.photoFileId.isNotBlank() || p.voiceFileId.isNotBlank() ||
             OwnerCommandPolicy.parse(p.text) != null ||
             IdentityPolicy.claimsToBeOwner(p.text) ||
             IdentityPolicy.deniesBeingOwner(p.text) ||

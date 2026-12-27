@@ -284,7 +284,8 @@ object AgentEngine {
             return
         }
         val pending = PendingBotReply(msg.chatId, msg.id, msg.senderName,
-            msg.text, chatKind, msg.atMs, msg.photoFileId, msg.senderId)
+            msg.text, chatKind, msg.atMs, msg.photoFileId, msg.senderId,
+            msg.voiceFileId)
         BackgroundState.addPending(ctx, pending)
         drainReplyLane(ctx, bot, msg.chatId)
     }
@@ -397,6 +398,13 @@ object AgentEngine {
                 }
             }
         }
+        // Aram / Arαm / Aram Aoyal account = آرام the developer,
+        // proven as he named them; a stale code challenge never
+        // un-proves his own account.
+        if (pending.chatKind == "private" &&
+            IdentityPolicy.isOwnerAccountName(pending.senderName)) {
+            SecretStore.setIdentityAwaitingCode(ctx, pending.chatId, false)
+        }
         val isOwner = pending.chatKind == "private" &&
             SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName) &&
             !SecretStore.identityAwaitingCode(ctx, pending.chatId)
@@ -435,7 +443,8 @@ object AgentEngine {
         // and explicit publish orders execute, not mere chat.
         val ownerCommand = if (isOwner && identityReply == null)
             OwnerCommandPolicy.parse(pending.text) else null
-        var reply = if (identityReply != null) {
+        var reply = if (identityReply != null &&
+            pending.photoFileId.isBlank() && pending.voiceFileId.isBlank()) {
             identityReply
         } else if (!isOwner && OwnerCommandPolicy.isInviteLink(pending.text)) {
             // Private invite, unproven chat: explain both reasons,
@@ -446,6 +455,24 @@ object AgentEngine {
                 (bot as? TelegramBotClient)?.identity?.username.orEmpty())
         } else if (ownerCommand != null) {
             executeOwnerCommand(ctx, bot, ownerCommand)
+        } else if (pending.voiceFileId.isNotBlank()) {
+            // Real hearing: download the voice note and let the
+            // brain transcribe/analyse it, answer its content —
+            // never «محتوى غير نصي» (آرام 2026-12-27).
+            val botClient = bot as? TelegramBotClient
+            val bytes = botClient?.let {
+                runCatching { it.downloadPhoto(pending.voiceFileId) }.getOrNull()
+            }
+            if (bytes == null || bytes.isEmpty()) {
+                AppState.step(ctx, "وصلت بصمة من ${pending.senderName} وتعذر تنزيلها، أعيد المحاولة بالخلفية.")
+                return false
+            }
+            BrainClient.composeVoiceReply(ctx, pending.senderName, history,
+                bytes, isOwner).getOrNull()
+                ?: run {
+                    AppState.step(ctx, "تعذر سماع بصمة ${pending.senderName}، أعيد المحاولة بالخلفية.")
+                    return false
+                }
         } else if (pending.photoFileId.isNotBlank()) {
             // Real vision: download the actual image and let the brain
             // analyse it in this person's context. Never claim to have
@@ -494,6 +521,12 @@ object AgentEngine {
         }
         // First conversation with this person only: introduce himself
         // once as آرام's personal assistant, never repeated after.
+        // Similarity check before sending: no latched opener, no
+        // verbatim duplicate of the previous reply.
+        val lastOutgoing = historyList.lastOrNull { it.outgoing }?.text
+        if (ReplyVarietyPolicy.tooSimilar(reply, lastOutgoing)) {
+            reply = ReplyVarietyPolicy.devary(reply, seed)
+        }
         val firstConversation = personMemory.isBlank() &&
             historyList.none { it.outgoing }
         if (firstConversation && pending.chatKind == "private") {
@@ -602,6 +635,11 @@ object AgentEngine {
             AppState.stopLatched.value) {
             AppState.step(ctx, "تعذرت صياغة الرد الجامع لـ${latest.senderName}، أعيد المحاولة بالخلفية.")
             return false
+        }
+        val lastOutgoingBatch = historyList.lastOrNull { it.outgoing }?.text
+        if (ReplyVarietyPolicy.tooSimilar(reply, lastOutgoingBatch)) {
+            reply = ReplyVarietyPolicy.devary(
+                reply, latest.messageId.toLongOrNull() ?: 0L)
         }
         val firstConversation = personMemory.isBlank() &&
             historyList.none { it.outgoing }

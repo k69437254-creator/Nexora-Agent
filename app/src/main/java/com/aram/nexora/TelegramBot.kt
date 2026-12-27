@@ -600,6 +600,8 @@ class TelegramBotClient(
         val photoSizes = msg.optJSONArray("photo")
         val photoFileId = if (photoSizes != null && photoSizes.length() > 0)
             photoSizes.getJSONObject(photoSizes.length() - 1).optString("file_id") else ""
+        val voiceFileId = (msg.optJSONObject("voice")
+            ?: msg.optJSONObject("audio"))?.optString("file_id").orEmpty()
         val from = msg.optJSONObject("from")
         val sender = listOf(from?.optString("first_name").orEmpty(),
             from?.optString("last_name").orEmpty())
@@ -612,7 +614,11 @@ class TelegramBotClient(
             id = msg.optLong("message_id").toString(),
             chatId = chat.optLong("id").toString(),
             outgoing = false,
-            text = text.ifBlank { if (photoFileId.isNotBlank()) "[صورة]" else "[محتوى غير نصي]" },
+            text = text.ifBlank { when {
+                photoFileId.isNotBlank() -> "[صورة]"
+                voiceFileId.isNotBlank() -> "[بصمة صوتية]"
+                else -> "[محتوى غير نصي]"
+            } },
             atMs = msg.optLong("date") * 1000L,
             senderName = sender,
             photoFileId = photoFileId,
@@ -625,6 +631,7 @@ class TelegramBotClient(
             replyToSenderChatId = replySenderChat?.optLong("id")?.toString().orEmpty(),
             replyToAutomaticForward = replyTo?.optBoolean("is_automatic_forward") == true,
             senderId = from?.optLong("id")?.takeIf { it != 0L }?.toString().orEmpty(),
+            voiceFileId = voiceFileId,
         )
         rememberChat(chat, proto.text)
         storeMessage(proto)
