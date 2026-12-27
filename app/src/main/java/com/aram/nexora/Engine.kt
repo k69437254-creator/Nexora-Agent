@@ -295,6 +295,22 @@ object AgentEngine {
             if (replyLanes[chatId]?.isActive == true) return
             replyLanes[chatId] = scope.launch {
                 try {
+                    // Backlog triage: accumulated messages are NOT all
+                    // attacked at once (آرام 2026-12-27). Important
+                    // ones only; greetings/duplicates superseded are
+                    // dropped from the owed queue, remembered in the
+                    // person's memory, never answered in a flood.
+                    val queued = BackgroundState.loadPending(ctx)
+                        .filter { it.chatId == chatId }
+                    val chosen = BacklogPolicy.select(
+                        queued, System.currentTimeMillis())
+                        .map { it.key }.toSet()
+                    queued.filter { it.key !in chosen }.forEach { skipped ->
+                        BackgroundState.removePending(ctx, skipped.key)
+                        PersonMemory.remember(ctx, skipped.chatId,
+                            skipped.senderName, skipped.text,
+                            "(رسالة متراكمة غير مهمة، لم يُرد عليها)")
+                    }
                     while (!AppState.stopLatched.value) {
                         val pending = PendingReplyQueue.nextFor(
                             BackgroundState.loadPending(ctx), chatId) ?: break
@@ -353,6 +369,31 @@ object AgentEngine {
             IdentityPolicy.asksWhoAmI(pending.text) ->
                 identityReply = IdentityPolicy.whoAmIAnswer(pending.senderName, seed)
         }
+        // فاطمة: مثبتة بسؤال أخت آرام (ملاك) وحدها اللطيفة؛ غيرها
+        // معاملة عادية صارمة، والادعاء وحده لا يصدَّق أبداً.
+        val isFatima = pending.chatKind == "private" &&
+            FatimaPolicy.isFatimaName(pending.senderName)
+        var fatimaVerified = isFatima &&
+            SecretStore.isVerifiedFatimaChat(ctx, pending.chatId)
+        if (identityReply == null && isFatima && !fatimaVerified) {
+            when {
+                SecretStore.fatimaAwaitingProof(ctx, pending.chatId) &&
+                    FatimaPolicy.proofMatches(pending.text) -> {
+                    SecretStore.markVerifiedFatimaChat(ctx, pending.chatId)
+                    SecretStore.setFatimaAwaitingProof(ctx, pending.chatId, false)
+                    fatimaVerified = true
+                    identityReply = FatimaPolicy.verifiedGreeting(seed)
+                }
+                SecretStore.fatimaAwaitingProof(ctx, pending.chatId) -> {
+                    SecretStore.setFatimaAwaitingProof(ctx, pending.chatId, false)
+                    identityReply = FatimaPolicy.failedProof(seed)
+                }
+                FatimaPolicy.claimsGirlfriend(pending.text) -> {
+                    SecretStore.setFatimaAwaitingProof(ctx, pending.chatId, true)
+                    identityReply = FatimaPolicy.challenge(seed)
+                }
+            }
+        }
         val isOwner = pending.chatKind == "private" &&
             SecretStore.claimBotOwnerNamed(ctx, pending.chatId, pending.senderName) &&
             !SecretStore.identityAwaitingCode(ctx, pending.chatId)
@@ -374,6 +415,14 @@ object AgentEngine {
                 "ممنوع تناديه آرام أو تفترضه آرام أو مطوّرك. نادِه باسمه فقط عند الحاجة."
         else " الطرف الثاني اسم حسابه ما بيه اسم عربي أو إنجليزي واضح، وهو مو آرام؛ " +
             "جاوبه مباشرة دون ذكر أي اسم، وممنوع تفترضه آرام."
+        val fatimaNote = when {
+            fatimaVerified -> FatimaPolicy.VERIFIED_NOTE +
+                if (FatimaPolicy.isProvoking(pending.text))
+                    " رسالتها الآن استفزاز وحشرية: عيّط بيها بحدة ووقّفها عند حدها."
+                else ""
+            isFatima -> FatimaPolicy.UNVERIFIED_NOTE
+            else -> ""
+        }
         // Proven owner controls Eren from the bot chat itself: links
         // and explicit publish orders execute, not mere chat.
         val ownerCommand = if (isOwner && identityReply == null)
@@ -405,7 +454,7 @@ object AgentEngine {
         } else if (isOwner) {
             BrainClient.composeOwnerReply(ctx, history, pending.text).getOrNull()
         } else {
-            BrainClient.composeReply(ctx, contract, pending.text, history, identityNote).getOrNull()
+            BrainClient.composeReply(ctx, contract, pending.text, history, identityNote + fatimaNote).getOrNull()
         }
         // No privacy-refusal loop: آرام ordered answering anyone about
         // his known facts. A refusal is replaced by the direct fact.
@@ -438,7 +487,10 @@ object AgentEngine {
         (bot as? TelegramBotClient)?.sendTyping(pending.chatId)
         // Group/comment answers land in the exact place: as a reply
         // to that message/comment itself.
-        val sent = if (pending.chatKind != "private" && bot is TelegramBotClient)
+        // Always a reply to that specific message itself (آرام
+        // 2026-12-27), private and group alike — never a plain send
+        // floating loose in the chat.
+        val sent = if (bot is TelegramBotClient)
             bot.sendReply(pending.chatId, pending.messageId, reply)
         else bot.sendText(pending.chatId, reply)
         if (sent.isFailure) {
@@ -992,9 +1044,24 @@ object AgentEngine {
             TelegramMode.PERSONAL -> SecretStore.telegramReady(app) &&
                 SecretStore.proxyConfigured(app)
         }
-        if (BackgroundPolicy.shouldResume(ready && SecretStore.brainReady(app))) {
+        // The ear runs whenever the bot is configured, brain or not:
+        // messages must be heard in background the moment the phone
+        // has net (آرام 2026-12-27 live failure). Replies compose
+        // when the brain answers; hearing never waits for it.
+        if (BackgroundPolicy.shouldResume(ready)) {
             resumeConfigured(app, ConnectorId.TELEGRAM)
         }
+        // Dead-ear detection: READY on paper but no successful poll
+        // for 3 minutes (Tor/OEM froze the loop) — restart it here,
+        // from the heartbeat, without آرام opening anything.
+        (clientFor(app, ConnectorId.TELEGRAM) as? TelegramBotClient)
+            ?.let { bc ->
+                if (bc.pollStale(System.currentTimeMillis())) {
+                    AppState.step(app, "أعيد تشغيل أذن البوت تلقائياً بالخلفية…")
+                    bc.forceRestartPolling()
+                }
+            }
+        BackgroundAlarm.scheduleChain(app)
         drainAllPending(app)
         val persisted = BackgroundState.loadContract(app)
         if (BackgroundPolicy.shouldResumeContract(
@@ -1032,6 +1099,7 @@ object AgentEngine {
  */
 class AgentForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var heartbeat: Job? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1043,6 +1111,14 @@ class AgentForegroundService : Service() {
             val pm = getSystemService(PowerManager::class.java)
             wakeLock = pm?.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK, "EREN:agent")?.apply {
+                setReferenceCounted(false); acquire()
+            }
+            val wm = applicationContext.getSystemService(
+                android.net.wifi.WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            wifiLock = wm?.createWifiLock(
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "EREN:agent")?.apply {
                 setReferenceCounted(false); acquire()
             }
         }
@@ -1065,7 +1141,7 @@ class AgentForegroundService : Service() {
             ?: return START_STICKY
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, AppIdentity.NAME,
-                NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "وكيل التواصل يعمل بالخلفية"
                 setShowBadge(false)
             })
@@ -1135,6 +1211,7 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         heartbeat?.cancel(); heartbeat = null
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         // Killed by the system/OEM: come back by ourselves.
         scheduleRestart(applicationContext)
         super.onDestroy()
@@ -1210,6 +1287,51 @@ class ErenApplication : android.app.Application() {
             WorkManager.initialize(this, androidx.work.Configuration.Builder().build())
         }
         runCatching { BackgroundWatchdog.schedule(this) }
+        runCatching { BackgroundAlarm.scheduleChain(this) }
+    }
+}
+
+/**
+ * One-minute alarm chain (آرام 2026-12-27: «لازم يراسل حتى لو
+ * التطبيق ما مفتوح، المهم تلفونه متصل بالنت»). Independent of the
+ * process: every minute the alarm wakes the phone, re-raises the
+ * foreground service, re-ensures the bot ear and owed replies, and
+ * schedules the next minute — even if the OEM killed the process
+ * while آرام was away. Exact when Android permits, allow-while-idle
+ * otherwise. Force-stop from system settings remains the one honest
+ * limit Android imposes on every app.
+ */
+class BackgroundAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        runCatching {
+            AgentForegroundService.start(context,
+                "${AppIdentity.NAME} يعمل بالخلفية")
+        }
+        runCatching { AgentEngine.ensureBackground(context) }
+        BackgroundAlarm.scheduleChain(context)
+    }
+}
+
+object BackgroundAlarm {
+    fun scheduleChain(ctx: Context) {
+        runCatching {
+            val am = ctx.getSystemService(AlarmManager::class.java) ?: return
+            val pi = PendingIntent.getBroadcast(
+                ctx, 11,
+                Intent(ctx, BackgroundAlarmReceiver::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or
+                    PendingIntent.FLAG_IMMUTABLE)
+            val at = SystemClock.elapsedRealtime() + 60_000L
+            val exact = Build.VERSION.SDK_INT < 31 ||
+                am.canScheduleExactAlarms()
+            if (exact) {
+                am.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+            } else {
+                am.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+            }
+        }
     }
 }
 

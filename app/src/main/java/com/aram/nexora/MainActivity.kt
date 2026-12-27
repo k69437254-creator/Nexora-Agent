@@ -178,9 +178,11 @@ class MainActivity : ComponentActivity() {
             // phones kill the agent minutes after آرام leaves the app.
             runCatching {
                 val pm = getSystemService(android.os.PowerManager::class.java)
-                if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName) &&
-                    !BackgroundState.batteryAsked(this)) {
-                    BackgroundState.markBatteryAsked(this)
+                // Asked every open until granted: without the
+                // exemption the phone kills the agent in background
+                // and آرام's order «يراسل حتى لو التطبيق ما مفتوح»
+                // cannot hold (live failure 2026-12-27).
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
                     startActivity(Intent(
                         android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         android.net.Uri.parse("package:$packageName")))

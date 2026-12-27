@@ -191,6 +191,8 @@ class TelegramBotClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     @Volatile private var netFails = 0
+    @Volatile var lastPollOkMs: Long = 0L
+        private set
     @Volatile private var state = LoginState()
     @Volatile var identity: BotIdentity? = null
         private set
@@ -310,6 +312,18 @@ class TelegramBotClient(
         Result.failure(IllegalStateException(botErrorText(e)))
     } catch (e: Exception) {
         Result.failure(IllegalStateException("فشل الرد: ${e.message}"))
+    }
+
+    /** Poll loop alive on paper but silent too long = dead ear. */
+    fun pollStale(nowMs: Long): Boolean =
+        state.stage == LoginStage.READY && autoPoll &&
+            lastPollOkMs > 0 && nowMs - lastPollOkMs > 180_000L
+
+    /** Force a fresh poll loop + route proof (background watchdog). */
+    fun forceRestartPolling() {
+        pollJob?.cancel(); pollJob = null
+        lastPollOkMs = System.currentTimeMillis()
+        scope.launch { runCatching { start() } }
     }
 
     fun knownChatIds(): Set<String> = chatsById.keys.toSet()
@@ -457,6 +471,7 @@ class TelegramBotClient(
             while (isActive) {
                 try {
                     pollOnce(timeoutSec = 25); netFails = 0
+                    lastPollOkMs = System.currentTimeMillis()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: BotApiException) {

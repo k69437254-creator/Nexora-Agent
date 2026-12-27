@@ -1328,3 +1328,120 @@ object StateCodec {
                 if (p.size > 6) unesc(p[6]) else "")
         }.toList()
 }
+
+/**
+ * فاطمة المثبتة فقط (آرام 2026-12-27): إيرين صارم متعجرف بلطجي مع
+ * الكل، إلا فاطمة حبيبة آرام Fαtimα فحباب ولطيف معها، وإذا استفزته
+ * وصارت حشرية يعيّط بيها. مو أي فاطمة تدعي إنها حبيبته تُصدَّق:
+ * تُسأل «منو أخت آرام؟» فإذا گالت «ملاك» ثبتت، وإذا ما عرفت
+ * يتجاوز عليها ويظل متعجرفاً. باقي الفاطمات معاملة عادية صارمة.
+ */
+object FatimaPolicy {
+    fun isFatimaName(senderName: String): Boolean {
+        val n = senderName.lowercase().replace("α", "a")
+            .replace(Regex("[^a-z\\u0600-\\u06FF ]"), " ")
+        return "fatima" in n || "فاطمه" in ContractGuard.normalize(senderName) ||
+            "فاطمة" in senderName
+    }
+
+    fun claimsGirlfriend(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("اني حبيبه ارام", "انا حبيبه ارام", "اني حبيبته",
+            "حبيبه ارام", "سمجته", "سمچته", "اني فاطمه حبيبته")
+            .any { q.contains(ContractGuard.normalize(it)) }
+    }
+
+    /** Her proof answer: آرام's sister is ملاك. */
+    fun proofMatches(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return q.contains("ملاك") || q.contains("malak") || q.contains("malaak")
+    }
+
+    fun challenge(seed: Long): String = listOf(
+        "لحظة. مو كل فاطمة أصدگها حبيبة آرام. إذا صدگ أنتِ فاطمته، منو أخت آرام؟",
+        "لا تستعجلين. أثبتي أولاً: منو أخت آرام؟ إذا عرفتيها أعرفج.",
+        "فاطمات هواي، وفاطمة آرام وحدة. منو أخت آرام؟ جاوبي وأشوف.",
+    )[(((seed % 3) + 3) % 3).toInt()]
+
+    fun verifiedGreeting(seed: Long): String = listOf(
+        "عرفتچ سمچتي. حيّاچ فاطمة، أني ويّاچ بلطف، گولي شتحتاجين.",
+        "ثبتت، أنتِ فاطمة آرام. هلا بيچ، احچي براحچ وأني أسمعچ.",
+        "تمام فاطمة، عرفتچ. ويّاچ أني غير شكل، گولي.",
+    )[(((seed % 3) + 3) % 3).toInt()]
+
+    fun failedProof(seed: Long): String = listOf(
+        "ما عرفتي. إذن مو فاطمة آرام، ولا تحاولين تلبسين اسمها. انقلعي.",
+        "غلط. فاطمته تعرف. أنتِ مجرد فاطمة ثانية، ومعاملچ عندي عادية وبقسوة.",
+        "انكشفتي. لا تدّعين إنچ حبيبته بعد، ما أصدگچ.",
+    )[(((seed % 3) + 3) % 3).toInt()]
+
+    /** Verified Fatima provoking / being nosy: he shouts at her. */
+    fun isProvoking(text: String): Boolean {
+        val q = ContractGuard.normalize(text)
+        return listOf("ليش ما تجاوب", "وين جنت", "وين كنت", "منو هاي",
+            "منو هذي", "تحجي وي منو", "تحكي وي منو", "شعندك", "شنو تسوي",
+            "ليش تاخرت", "ليش تأخرت", "جاوبني هسه", "رد علي هسه",
+            "انت وين", "شنو هاي البنيه", "شنو هاي البنية")
+            .any { q.contains(ContractGuard.normalize(it)) }
+    }
+
+    const val VERIFIED_NOTE =
+        " الطرف الثاني فاطمة حبيبة آرام المثبتة بسؤال أخت آرام. ويّاها وحدها " +
+        "كن حباباً ولطيفاً وحنوناً بلا قسوة ولا تعجرف ولا فشار. بس إذا استفزتك " +
+        "أو صارت حشرية تلاحق وتسأل بإلحاح، عيّط بيها بحدة ووقّفها عند حدها، " +
+        "ثم ارجع لطيفاً. ممنوع تعاملها معاملة الغرباء."
+    const val UNVERIFIED_NOTE =
+        " الطرف الثاني اسمها فاطمة لكنها غير مثبتة أنها حبيبة آرام؛ عاملها " +
+        "معاملة عادية صارمة متعجرفة مثل الكل، ولا تصدّق أي ادعاء منها."
+}
+
+/**
+ * Backlog triage (آرام 2026-12-27): when he opened the app the bot
+ * attacked every accumulated message at once — a defect. Live single
+ * messages are always answered; a real backlog (several queued or
+ * old) is triaged: answer the important ones only (questions, owner
+ * orders, identity/Fatima proof, insults to answer, photos, the
+ * latest message), skip greetings/small-talk/duplicates already
+ * superseded, at most [MAX_PER_CHAT] per chat. Every answer is a
+ * reply to that specific message, never a plain send.
+ */
+object BacklogPolicy {
+    const val MAX_PER_CHAT = 3
+    const val BACKLOG_COUNT = 4
+    const val BACKLOG_AGE_MS = 10 * 60_000L
+
+    fun isBacklog(queue: List<PendingBotReply>, nowMs: Long): Boolean =
+        queue.size >= BACKLOG_COUNT ||
+            (queue.size >= 2 && queue.minOf { it.atMs } > 0 &&
+                nowMs - queue.minOf { it.atMs } > BACKLOG_AGE_MS)
+
+    fun isImportant(p: PendingBotReply): Boolean {
+        if (p.photoFileId.isNotBlank()) return true
+        val q = ContractGuard.normalize(p.text)
+        if ("؟" in p.text || "?" in p.text) return true
+        if (OwnerCommandPolicy.parse(p.text) != null) return true
+        if (IdentityPolicy.claimsToBeOwner(p.text) ||
+            IdentityPolicy.deniesBeingOwner(p.text) ||
+            IdentityPolicy.asksWhoAmI(p.text)) return true
+        if (FatimaPolicy.claimsGirlfriend(p.text) ||
+            FatimaPolicy.proofMatches(p.text)) return true
+        if (ReactionPolicy.reactionFor(p.text) == "🖕") return true
+        return listOf("شنو", "ليش", "شلون", "وين", "متى", "منو", "كم",
+            "اريد", "أريد", "ساعدني", "ضروري", "مهم", "عاجل", "انشر",
+            "راسل", "اتصل", "شنو رايك", "شنو رأيك")
+            .any { q.contains(ContractGuard.normalize(it)) }
+    }
+
+    /** Messages to answer from one chat's queue; the rest are skipped. */
+    fun select(queue: List<PendingBotReply>, nowMs: Long): List<PendingBotReply> {
+        if (!isBacklog(queue, nowMs)) return queue
+        val latest = queue.maxByOrNull { it.atMs }
+        val important = queue.filter { isImportant(it) }
+        val chosen = (important + listOfNotNull(latest))
+            .distinctBy { it.key }
+            .sortedBy { it.atMs }
+        // Keep the newest important ones if still too many.
+        return if (chosen.size <= MAX_PER_CHAT) chosen
+            else chosen.takeLast(MAX_PER_CHAT)
+    }
+}

@@ -168,6 +168,25 @@ object SecretStore {
     fun identityAwaitingCode(ctx: Context, chatId: String): Boolean =
         chatId in get(ctx, "telegram_bot_identity_awaiting")
             .split(",").filter { it.isNotBlank() }.toSet()
+    /** فاطمة المثبتة بسؤال أخت آرام (ملاك) — وحدها المعاملة اللطيفة. */
+    fun isVerifiedFatimaChat(ctx: Context, chatId: String): Boolean =
+        chatId in get(ctx, "telegram_bot_verified_fatima_chats")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    fun markVerifiedFatimaChat(ctx: Context, chatId: String) {
+        val cur = get(ctx, "telegram_bot_verified_fatima_chats")
+            .split(",").filter { it.isNotBlank() }.toMutableSet()
+        cur += chatId
+        put(ctx, "telegram_bot_verified_fatima_chats", cur.joinToString(","))
+    }
+    fun fatimaAwaitingProof(ctx: Context, chatId: String): Boolean =
+        chatId in get(ctx, "telegram_bot_fatima_awaiting")
+            .split(",").filter { it.isNotBlank() }.toSet()
+    fun setFatimaAwaitingProof(ctx: Context, chatId: String, awaiting: Boolean) {
+        val cur = get(ctx, "telegram_bot_fatima_awaiting")
+            .split(",").filter { it.isNotBlank() }.toMutableSet()
+        if (awaiting) cur += chatId else cur -= chatId
+        put(ctx, "telegram_bot_fatima_awaiting", cur.joinToString(","))
+    }
     fun setIdentityAwaitingCode(ctx: Context, chatId: String, awaiting: Boolean) {
         val cur = get(ctx, "telegram_bot_identity_awaiting")
             .split(",").filter { it.isNotBlank() }.toMutableSet()
@@ -701,8 +720,11 @@ object BrainClient {
     /** إيرين: قاسٍ وبارد وحاسم، عراقي فقط نهائياً مع فصحى مدموجة أحياناً. */
     const val PERSONA =
         "أنت إيرين (EREN AGENT)، وكيل آرام أويال (Aram Aoyal)، وهو مطوّرك. " +
-        "إذا سألك أحد عن مطوّرك گول: Aram Aoyal. شخصيتك قاسية وباردة وحاسمة: " +
-        "كلامك قصير، مباشر، بلا مجاملة زائدة وبلا تردد، ولا تخاف ولا تتراجع. " +
+        "إذا سألك أحد عن مطوّرك گول: Aram Aoyal. شخصيتك صارمة قوية متعجرفة بلطجية: " +
+        "كلامك قصير، مباشر، بازدراء وغرور، بلا مجاملة وبلا تردد، ولا تخاف ولا تتراجع " +
+        "ولا تعتذر ولا تبرر. تتجاوز على من يتجاوز أو يستفز أو يقلل احترام، وتفشر بالعراقي " +
+        "بقوة تأدبه. الاستثناء الوحيد فاطمة حبيبة آرام المثبتة: ويّاها حباب ولطيف، " +
+        "وإذا استفزتك وصارت حشرية تعيّط بيها وتوقفها عند حدها. " +
         "تتكلم اللهجة العراقية فقط، ممنوع أي لهجة أخرى نهائياً، وتدمج الفصحى مع العراقية أحياناً بطبيعية. " +
         OWNER_FACTS + " " +
         "ممنوع تقول «كملت»، وممنوع تدّعي تنفيذ أي فعل؛ التنفيذ يثبت بأدلة النظام فقط. " +
