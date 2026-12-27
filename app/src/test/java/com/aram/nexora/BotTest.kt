@@ -467,30 +467,32 @@ class BacklogFatimaTest {
     private fun p(id: String, text: String, at: Long, photo: String = "") =
         PendingBotReply("c1", id, "شخص", text, "private", at, photo)
 
-    @Test fun liveSingleMessageAlwaysAnswered() {
-        val q = listOf(p("1", "هلا", 1000))
-        assertEquals(q, BacklogPolicy.select(q, 2000))
-    }
-
-    @Test fun backlogAnswersImportantOnlyNotFlood() {
+    @Test fun backlogOneCombinedMessageNoDuplicates() {
+        // آرام live 2026-12-27: opened app, bot answered every
+        // accumulated message separately, some duplicated. Order:
+        // one long message covering all unanswered.
         val now = 10_000_000L
         val q = listOf(
-            p("1", "هلا", now - 3_600_000),
-            p("2", "شلونك", now - 3_500_000),
-            p("3", "شنو رايك ببرشلونة؟", now - 3_400_000),
-            p("4", "هههه", now - 3_300_000),
-            p("5", "تمام", now - 3_200_000),
-            p("6", "وين آرام هسه؟", now - 3_100_000),
+            p("1", "وينك", now - 3_600_000),
+            p("2", "الوو", now - 3_500_000),
+            p("3", "الوو", now - 3_400_000),
+            p("4", "شنو رايك ببرشلونة؟", now - 3_300_000),
+            p("5", "وين آرام هسه؟", now - 3_200_000),
         )
-        val chosen = BacklogPolicy.select(q, now)
-        assertTrue(chosen.size <= BacklogPolicy.MAX_PER_CHAT)
-        assertTrue(chosen.any { it.messageId == "3" })
-        assertTrue(chosen.any { it.messageId == "6" })
-        assertFalse(chosen.any { it.messageId == "1" })
-        assertFalse(chosen.any { it.messageId == "4" })
+        val (special, normal) = BacklogPolicy.partition(q)
+        assertTrue(special.isEmpty())
+        assertEquals(5, normal.size)
+        val combined = BacklogPolicy.combinedText(normal)
+        assertTrue(combined.contains("رسالة واحدة طويلة"))
+        assertTrue(combined.contains("وينك"))
+        assertTrue(combined.contains("شنو رايك ببرشلونة؟"))
+        assertTrue(combined.contains("وين آرام هسه؟"))
+        // Duplicate collapsed once with its count, never twice.
+        assertEquals(1, combined.split("الوو").size - 1)
+        assertTrue(combined.contains("تكررت 2 مرات"))
     }
 
-    @Test fun backlogKeepsOwnerOrderAndPhoto() {
+    @Test fun backlogSpecialActsStayIndividual() {
         val now = 10_000_000L
         val q = listOf(
             p("1", "هلا", now - 3_600_000),
@@ -498,9 +500,9 @@ class BacklogFatimaTest {
             p("3", "", now - 3_400_000, photo = "f1"),
             p("4", "زين", now - 3_300_000),
         )
-        val chosen = BacklogPolicy.select(q, now)
-        assertTrue(chosen.any { it.messageId == "2" })
-        assertTrue(chosen.any { it.messageId == "3" })
+        val (special, normal) = BacklogPolicy.partition(q)
+        assertEquals(listOf("2", "3"), special.map { it.messageId })
+        assertEquals(listOf("1", "4"), normal.map { it.messageId })
     }
 
     @Test fun fatimaNameVariants() {

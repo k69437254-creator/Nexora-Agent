@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Exact minute alarm chain: precise wakeups and the Android
+         foreground-service-start exemption, so the agent re-raises
+         itself with the app closed (آرام 2026-12-27, 24h condition). -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
     <application

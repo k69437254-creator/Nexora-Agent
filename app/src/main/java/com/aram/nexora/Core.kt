@@ -1396,52 +1396,55 @@ object FatimaPolicy {
 }
 
 /**
- * Backlog triage (آرام 2026-12-27): when he opened the app the bot
- * attacked every accumulated message at once — a defect. Live single
- * messages are always answered; a real backlog (several queued or
- * old) is triaged: answer the important ones only (questions, owner
- * orders, identity/Fatima proof, insults to answer, photos, the
- * latest message), skip greetings/small-talk/duplicates already
- * superseded, at most [MAX_PER_CHAT] per chat. Every answer is a
- * reply to that specific message, never a plain send.
+ * Backlog answer (آرام 2026-12-27, superseding triage): when he
+ * opened the app the bot attacked every accumulated message with a
+ * separate reply, some duplicated — a defect. His order: ONE long
+ * message covering every unanswered message, no reply-per-message,
+ * no repetition. Only messages needing their own act stay individual:
+ * a photo (real vision), an owner command (execution), identity /
+ * secret-code / Fatima proof, a secret request. Everything else in
+ * the queue is answered together in that single message, sent as a
+ * reply to the latest of them. A live single message is answered
+ * singly as before.
  */
 object BacklogPolicy {
-    const val MAX_PER_CHAT = 3
-    const val BACKLOG_COUNT = 4
-    const val BACKLOG_AGE_MS = 10 * 60_000L
-
-    fun isBacklog(queue: List<PendingBotReply>, nowMs: Long): Boolean =
-        queue.size >= BACKLOG_COUNT ||
-            (queue.size >= 2 && queue.minOf { it.atMs } > 0 &&
-                nowMs - queue.minOf { it.atMs } > BACKLOG_AGE_MS)
-
-    fun isImportant(p: PendingBotReply): Boolean {
-        if (p.photoFileId.isNotBlank()) return true
-        val q = ContractGuard.normalize(p.text)
-        if ("؟" in p.text || "?" in p.text) return true
-        if (OwnerCommandPolicy.parse(p.text) != null) return true
-        if (IdentityPolicy.claimsToBeOwner(p.text) ||
+    /** Needs its own act, never folded into the combined message. */
+    fun isSpecial(p: PendingBotReply): Boolean =
+        p.photoFileId.isNotBlank() ||
+            OwnerCommandPolicy.parse(p.text) != null ||
+            IdentityPolicy.claimsToBeOwner(p.text) ||
             IdentityPolicy.deniesBeingOwner(p.text) ||
-            IdentityPolicy.asksWhoAmI(p.text)) return true
-        if (FatimaPolicy.claimsGirlfriend(p.text) ||
-            FatimaPolicy.proofMatches(p.text)) return true
-        if (ReactionPolicy.reactionFor(p.text) == "🖕") return true
-        return listOf("شنو", "ليش", "شلون", "وين", "متى", "منو", "كم",
-            "اريد", "أريد", "ساعدني", "ضروري", "مهم", "عاجل", "انشر",
-            "راسل", "اتصل", "شنو رايك", "شنو رأيك")
-            .any { q.contains(ContractGuard.normalize(it)) }
+            IdentityPolicy.asksWhoAmI(p.text) ||
+            FatimaPolicy.claimsGirlfriend(p.text) ||
+            FatimaPolicy.proofMatches(p.text) ||
+            OwnerFactsPolicy.asksForSecret(p.text)
+
+    /** (special, normal) split of one chat's owed queue, oldest first. */
+    fun partition(queue: List<PendingBotReply>):
+        Pair<List<PendingBotReply>, List<PendingBotReply>> {
+        val sorted = queue.sortedBy { it.atMs }
+        return sorted.filter { isSpecial(it) } to
+            sorted.filter { !isSpecial(it) }
     }
 
-    /** Messages to answer from one chat's queue; the rest are skipped. */
-    fun select(queue: List<PendingBotReply>, nowMs: Long): List<PendingBotReply> {
-        if (!isBacklog(queue, nowMs)) return queue
-        val latest = queue.maxByOrNull { it.atMs }
-        val important = queue.filter { isImportant(it) }
-        val chosen = (important + listOfNotNull(latest))
-            .distinctBy { it.key }
-            .sortedBy { it.atMs }
-        // Keep the newest important ones if still too many.
-        return if (chosen.size <= MAX_PER_CHAT) chosen
-            else chosen.takeLast(MAX_PER_CHAT)
+    /**
+     * The combined brief for the brain: every unanswered message
+     * once (exact duplicates collapsed with their count), with the
+     * standing order to answer all of them in one long message.
+     */
+    fun combinedText(queue: List<PendingBotReply>): String {
+        val counts = LinkedHashMap<String, Int>()
+        queue.sortedBy { it.atMs }.forEach { p ->
+            val t = p.text.trim()
+            if (t.isNotBlank()) counts[t] = (counts[t] ?: 0) + 1
+        }
+        val lines = counts.entries.mapIndexed { i, (t, n) ->
+            "${i + 1}. $t" + if (n > 1) " (تكررت $n مرات)" else ""
+        }
+        return "وصلتك رسائل متراكمة من نفس الشخص وما جاوبت عليها بعد:\n" +
+            lines.joinToString("\n") +
+            "\nجاوب عليها كلها برسالة واحدة طويلة مرتبة، رد على كل نقطة " +
+            "بمكانها، بدون تكرار وبدون ما تعيد نفس الكلام، وبأسلوبك " +
+            "الطبيعي كأنك قريتهن هسه وجاوبت مرة وحدة."
     }
 }

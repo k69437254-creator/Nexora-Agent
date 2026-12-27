@@ -295,26 +295,25 @@ object AgentEngine {
             if (replyLanes[chatId]?.isActive == true) return
             replyLanes[chatId] = scope.launch {
                 try {
-                    // Backlog triage: accumulated messages are NOT all
-                    // attacked at once (آرام 2026-12-27). Important
-                    // ones only; greetings/duplicates superseded are
-                    // dropped from the owed queue, remembered in the
-                    // person's memory, never answered in a flood.
-                    val queued = BackgroundState.loadPending(ctx)
-                        .filter { it.chatId == chatId }
-                    val chosen = BacklogPolicy.select(
-                        queued, System.currentTimeMillis())
-                        .map { it.key }.toSet()
-                    queued.filter { it.key !in chosen }.forEach { skipped ->
-                        BackgroundState.removePending(ctx, skipped.key)
-                        PersonMemory.remember(ctx, skipped.chatId,
-                            skipped.senderName, skipped.text,
-                            "(رسالة متراكمة غير مهمة، لم يُرد عليها)")
-                    }
+                    // Backlog (آرام 2026-12-27): accumulated messages
+                    // get ONE long message covering all of them, no
+                    // reply-per-message flood, no duplicates. Only
+                    // special acts (photo, owner command, identity /
+                    // Fatima proof, secret request) go individually.
                     while (!AppState.stopLatched.value) {
-                        val pending = PendingReplyQueue.nextFor(
-                            BackgroundState.loadPending(ctx), chatId) ?: break
-                        if (!answerPending(ctx, bot, pending)) break
+                        val queued = BackgroundState.loadPending(ctx)
+                            .filter { it.chatId == chatId }
+                            .sortedBy { it.atMs }
+                        if (queued.isEmpty()) break
+                        val (special, normal) = BacklogPolicy.partition(queued)
+                        val ok = when {
+                            special.isNotEmpty() ->
+                                answerPending(ctx, bot, special.first())
+                            normal.size == 1 ->
+                                answerPending(ctx, bot, normal.first())
+                            else -> answerBatch(ctx, bot, normal)
+                        }
+                        if (!ok) break
                     }
                 } finally {
                     synchronized(replyLanes) { replyLanes.remove(chatId) }
@@ -507,6 +506,107 @@ object AgentEngine {
         startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: pending.senderName}")
         AppState.step(ctx, "رد البوت على ${chat?.title ?: pending.senderName} " +
             "— معرف الرسالة ${sent.getOrNull()}")
+        return true
+    }
+
+    /**
+     * One long message answering every accumulated unanswered
+     * message of this chat (آرام 2026-12-27), sent as a reply to the
+     * latest of them. All covered pendings are remembered and
+     * cleared together; failure keeps the whole batch owed for the
+     * background retry, never a partial flood.
+     */
+    private suspend fun answerBatch(
+        ctx: Context, bot: ChatProtocolClient, batch: List<PendingBotReply>,
+    ): Boolean {
+        if (AppState.stopLatched.value || batch.isEmpty()) return false
+        if (bot.loginState().stage != LoginStage.READY) {
+            runCatching { bot.start() }
+            if (bot.loginState().stage != LoginStage.READY) return false
+        }
+        val latest = batch.maxByOrNull { it.atMs } ?: return false
+        (bot as? TelegramBotClient)?.let { bc ->
+            bc.sendTyping(latest.chatId)
+            ReactionPolicy.reactionFor(latest.text)?.let { emoji ->
+                bc.react(latest.chatId, latest.messageId, emoji)
+            }
+        }
+        val isOwner = latest.chatKind == "private" &&
+            SecretStore.claimBotOwnerNamed(ctx, latest.chatId, latest.senderName) &&
+            !SecretStore.identityAwaitingCode(ctx, latest.chatId)
+        val isFatima = latest.chatKind == "private" &&
+            FatimaPolicy.isFatimaName(latest.senderName)
+        val fatimaVerified = isFatima &&
+            SecretStore.isVerifiedFatimaChat(ctx, latest.chatId)
+        val chat = bot.chats().getOrNull()?.firstOrNull { it.id == latest.chatId }
+        val historyList = bot.history(latest.chatId).getOrElse { emptyList() }
+        val personMemory = PersonMemory.load(ctx, latest.chatId)
+        val history = (if (personMemory.isBlank()) "" else
+            "ذاكرة هذا الشخص وحده (لا تخلطها بغيره):\n$personMemory\n") +
+            historyList.takeLast(16).joinToString("\n") {
+                (if (it.outgoing) "البوت: " else
+                    "${IdentityPolicy.displayNameOrNull(it.senderName) ?: "الطرف الثاني"}: ") + it.text
+            }
+        val displayName = IdentityPolicy.displayNameOrNull(latest.senderName)
+        val identityNote = if (isOwner) "" else if (displayName != null)
+            " الطرف الثاني اسمه $displayName حسب اسم حسابه، وهو مو آرام؛ " +
+                "ممنوع تناديه آرام أو تفترضه آرام أو مطوّرك. نادِه باسمه فقط عند الحاجة."
+        else " الطرف الثاني اسم حسابه ما بيه اسم عربي أو إنجليزي واضح، وهو مو آرام؛ " +
+            "جاوبه مباشرة دون ذكر أي اسم، وممنوع تفترضه آرام."
+        val fatimaNote = when {
+            fatimaVerified -> FatimaPolicy.VERIFIED_NOTE
+            isFatima -> FatimaPolicy.UNVERIFIED_NOTE
+            else -> ""
+        }
+        val combined = BacklogPolicy.combinedText(batch)
+        val contract = TaskContract("bot-batch-" + latest.key, combined,
+            ConnectorId.TELEGRAM, person = chat?.title ?: latest.senderName,
+            action = AgentAction.REPLY_PERSON, continuous = true)
+        var reply = if (isOwner)
+            BrainClient.composeOwnerReply(ctx, history, combined).getOrNull()
+        else
+            BrainClient.composeReply(ctx, contract, combined, history,
+                identityNote + fatimaNote).getOrNull()
+        if (!reply.isNullOrBlank() && OwnerFactsPolicy.isPrivacyRefusal(reply)) {
+            reply = OwnerFactsPolicy.directFactAnswer(
+                latest.text, latest.messageId.toLongOrNull() ?: 0L)
+                ?: reply.takeIf { !OwnerFactsPolicy.isPrivacyRefusal(it) }
+        }
+        if (!reply.isNullOrBlank() && !isOwner &&
+            IdentityPolicy.isFabricatedIdentityClaim(reply)) {
+            reply = IdentityPolicy.whoAmIAnswer(
+                latest.senderName, latest.messageId.toLongOrNull() ?: 0L)
+        }
+        if (reply.isNullOrBlank() || !ContractGuard.replyAllowed(reply) ||
+            AppState.stopLatched.value) {
+            AppState.step(ctx, "تعذرت صياغة الرد الجامع لـ${latest.senderName}، أعيد المحاولة بالخلفية.")
+            return false
+        }
+        val firstConversation = personMemory.isBlank() &&
+            historyList.none { it.outgoing }
+        if (firstConversation && latest.chatKind == "private") {
+            reply = IntroPolicy.intro(
+                latest.messageId.toLongOrNull() ?: 0L) + "\n" + reply
+        }
+        (bot as? TelegramBotClient)?.sendTyping(latest.chatId)
+        val sent = if (bot is TelegramBotClient)
+            bot.sendReply(latest.chatId, latest.messageId, reply)
+        else bot.sendText(latest.chatId, reply)
+        if (sent.isFailure) {
+            AppState.step(ctx, "فشل الرد الجامع على ${latest.senderName}: " +
+                "${sent.exceptionOrNull()?.message} — أعيد المحاولة بالخلفية.")
+            return false
+        }
+        batch.forEach { p ->
+            PersonMemory.remember(ctx, p.chatId, p.senderName, p.text, reply)
+            BackgroundState.removePending(ctx, p.key)
+        }
+        AppState.liveChat.value = chat
+        AppState.liveMessages.value = bot.history(latest.chatId)
+            .getOrElse { historyList }
+        startLiveBroadcast(null, "محادثة البوت مع ${chat?.title ?: latest.senderName}")
+        AppState.step(ctx, "رد جامع واحد على ${batch.size} رسالة من " +
+            "${chat?.title ?: latest.senderName} — معرف الرسالة ${sent.getOrNull()}")
         return true
     }
 
@@ -1040,16 +1140,54 @@ object AgentEngine {
      * immediately and does all work on IO, single-flight so the
      * minute alarm can never pile work onto a busy main thread.
      */
+    @Volatile private var ensureStartedAtMs = 0L
+
     fun ensureBackground(ctx: Context, startService: Boolean = true) {
         val app = ctx.applicationContext
         if (startService) {
             AgentForegroundService.start(app, "${AppIdentity.NAME} يعمل بالخلفية")
         }
-        if (!ensureRunning.compareAndSet(false, true)) return
-        scope.launch(Dispatchers.IO) {
-            try { ensureBackgroundWork(app) }
-            finally { ensureRunning.set(false) }
+        // Wedge guard: a hung ensure must never silence every later
+        // heartbeat (the ear then only revives when آرام opens the
+        // app — his live failure twice). Stale flag is force-reset.
+        if (!ensureRunning.compareAndSet(false, true)) {
+            if (System.currentTimeMillis() - ensureStartedAtMs < 180_000L) return
+            ensureRunning.set(false)
+            if (!ensureRunning.compareAndSet(false, true)) return
         }
+        ensureStartedAtMs = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            try {
+                withTimeoutOrNull(120_000L) { ensureBackgroundWork(app) }
+            } finally { ensureRunning.set(false) }
+        }
+    }
+
+    /**
+     * Awaited ensure for alarm/boot/worker entries (آرام 2026-12-27:
+     * «لازم يراسل حتى لو التطبيق ما مفتوح» — acceptance criterion
+     * one). Fire-and-forget was a root: onReceive/doWork returned,
+     * the process became cached and the OEM killed it before the
+     * ear ever polled. Callers now hold the process (goAsync /
+     * worker) until the bot is re-raised and owed replies drain,
+     * bounded so no entry can hang the system.
+     */
+    suspend fun ensureBackgroundNow(ctx: Context, drainBudgetMs: Long = 45_000L) {
+        val app = ctx.applicationContext
+        AgentForegroundService.start(app, "${AppIdentity.NAME} يعمل بالخلفية")
+        ensureBackground(app, startService = false)
+        val deadline = System.currentTimeMillis() + drainBudgetMs
+        while (System.currentTimeMillis() < deadline) {
+            val owed = BackgroundState.loadPending(app).isNotEmpty()
+            val earReady = (clientFor(app, ConnectorId.TELEGRAM)
+                as? TelegramBotClient)?.let {
+                it.loginState().stage == LoginStage.READY
+            } ?: true
+            if (!owed && earReady && !ensureRunning.get()) break
+            if (owed) drainAllPending(app)
+            delay(2_000L)
+        }
+        BackgroundAlarm.scheduleChain(app)
     }
 
     private fun ensureBackgroundWork(app: Context) {
@@ -1253,9 +1391,17 @@ class AgentForegroundService : Service() {
                     Intent(ctx, AgentForegroundService::class.java)
                         .putExtra("text", "${AppIdentity.NAME} يعمل بالخلفية"),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                am.setAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + 2_000, pi)
+                val at = SystemClock.elapsedRealtime() + 2_000
+                // Exact alarm: precise wakeup + foreground-service
+                // start exemption on Android 12+, so a killed agent
+                // re-raises itself with the app closed.
+                if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+                } else {
+                    am.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+                }
             }
             BackgroundWatchdog.schedule(ctx)
         }
@@ -1269,9 +1415,11 @@ class BackgroundWatchdogWorker(
     ctx: Context, params: WorkerParameters,
 ) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
-        AgentForegroundService.start(applicationContext,
-            "${AppIdentity.NAME} يعمل بالخلفية")
-        runCatching { AgentEngine.ensureBackground(applicationContext) }
+        // Awaited, not fire-and-forget: returning at once let the
+        // system kill the process before the ear polled.
+        runCatching {
+            AgentEngine.ensureBackgroundNow(applicationContext, 120_000L)
+        }
         return Result.success()
     }
 }
@@ -1303,6 +1451,9 @@ class ErenApplication : android.app.Application() {
         }
         runCatching { BackgroundWatchdog.schedule(this) }
         runCatching { BackgroundAlarm.scheduleChain(this) }
+        // Any process start (alarm, worker, boot, OEM relaunch)
+        // re-raises the ear immediately, not only an app open.
+        runCatching { AgentEngine.ensureBackground(this) }
     }
 }
 
@@ -1318,12 +1469,26 @@ class ErenApplication : android.app.Application() {
  */
 class BackgroundAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        runCatching {
-            AgentForegroundService.start(context,
-                "${AppIdentity.NAME} يعمل بالخلفية")
-        }
-        runCatching { AgentEngine.ensureBackground(context) }
         BackgroundAlarm.scheduleChain(context)
+        // goAsync + WakeLock + awaited ensure: the process is held
+        // until the service is re-raised, the ear polls and owed
+        // replies drain. Returning instantly was a root of the
+        // closed-app silence (cached process killed by the OEM).
+        val pending = goAsync()
+        val app = context.applicationContext
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val wl = runCatching {
+                app.getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EREN:alarm")
+                    ?.apply { setReferenceCounted(false); acquire(60_000L) }
+            }.getOrNull()
+            try {
+                runCatching { AgentEngine.ensureBackgroundNow(app) }
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
+                pending.finish()
+            }
+        }
     }
 }
 
@@ -1390,12 +1555,16 @@ object ErenNotifier {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         // FGS launch from boot can be restricted on modern Android;
-        // failure must never crash the process.
-        runCatching {
-            AgentForegroundService.start(context, "${AppIdentity.NAME} يعمل بالخلفية")
-            BackgroundWatchdog.schedule(context)
+        // failure must never crash the process. Awaited via goAsync
+        // so the ear resumes after reboot/update with no app open.
+        BackgroundAlarm.scheduleChain(context)
+        runCatching { BackgroundWatchdog.schedule(context) }
+        val pending = goAsync()
+        val app = context.applicationContext
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                runCatching { AgentEngine.ensureBackgroundNow(app) }
+            } finally { pending.finish() }
         }
-        // Protocol clients resume from the foreground service once it is
-        // actually running, not synchronously inside a broadcast.
     }
 }

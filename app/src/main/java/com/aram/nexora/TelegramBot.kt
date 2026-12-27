@@ -193,6 +193,7 @@ class TelegramBotClient(
     @Volatile private var netFails = 0
     @Volatile var lastPollOkMs: Long = 0L
         private set
+    @Volatile private var pollStartedAtMs: Long = 0L
     @Volatile private var state = LoginState()
     @Volatile var identity: BotIdentity? = null
         private set
@@ -314,10 +315,18 @@ class TelegramBotClient(
         Result.failure(IllegalStateException("فشل الرد: ${e.message}"))
     }
 
-    /** Poll loop alive on paper but silent too long = dead ear. */
-    fun pollStale(nowMs: Long): Boolean =
-        state.stage == LoginStage.READY && autoPoll &&
-            lastPollOkMs > 0 && nowMs - lastPollOkMs > 180_000L
+    /**
+     * Dead ear, every shape (آرام 2026-12-27 closed-app silence):
+     * READY on paper but the poll job died, or never succeeded, or
+     * no successful poll for 2 minutes (a live long-poll succeeds
+     * at least every ~40s). The heartbeat force-restarts it.
+     */
+    fun pollStale(nowMs: Long): Boolean {
+        if (state.stage != LoginStage.READY || !autoPoll) return false
+        if (pollJob?.isActive != true) return true
+        if (lastPollOkMs > 0) return nowMs - lastPollOkMs > 120_000L
+        return pollStartedAtMs > 0 && nowMs - pollStartedAtMs > 180_000L
+    }
 
     /** Force a fresh poll loop + route proof (background watchdog). */
     fun forceRestartPolling() {
@@ -467,6 +476,7 @@ class TelegramBotClient(
 
     private fun startPolling() {
         if (pollJob?.isActive == true) return
+        pollStartedAtMs = System.currentTimeMillis()
         pollJob = scope.launch {
             while (isActive) {
                 try {
