@@ -340,9 +340,29 @@ object IntentRouter {
         (action == AgentAction.MESSAGE || action == AgentAction.REPLY_PERSON) &&
             !isOneShot(text)
     fun extractTopic(text: String): String? {
-        val m = Regex("(?:احكيله|احكي له|احكي معاه|احكي وياه|سولف وياه|سولف معاه|تكلم معاه|تكلم وياه|حاجيه|كلمه)\\s+(?:عن|على|بخصوص)\\s+(.+)$")
-            .find(text)?.groupValues?.get(1)?.trim()
-        return m?.trim('.', '،', ',')?.ifBlank { null }
+        val t = text.trim()
+        // Introduction is a conversation instruction, not silence:
+        // «راسل Aram Aoyal وعرفه عن نفسك» must produce an opening.
+        if (listOf("عرفه عن نفسك", "عرّفه عن نفسك", "عرفها عن نفسك",
+                "عرف بنفسك", "عرّف بنفسك", "قدم نفسك", "قدّم نفسك",
+                "introduce yourself").any { t.contains(it) }) {
+            return "عرّف بنفسك له: أنت إيرين، وكيل آرام أويال، وابدأ معه محادثة طبيعية"
+        }
+        val patterns = listOf(
+            Regex("(?:احكيله|احكي له|احكي معاه|احكي وياه|سولف وياه|سولف معاه|تكلم معاه|تكلم وياه|حاجيه|كلمه|حدثه|حدّثه|تحدث معه|تحدث وياه)\\s+(?:عن|على|بخصوص)\\s+(.+)$"),
+            Regex("(?:و?احكيله|و?حدثه|و?حدّثه|و?تكلم وياه|و?تحدث معه|و?سولف وياه)\\s+(?:عن|على|بخصوص)\\s+(.+)$"),
+        )
+        for (p in patterns) {
+            val m = p.find(t)?.groupValues?.get(1)?.trim()
+            val cleaned = m?.trim('.', '،', ',')?.ifBlank { null }
+            if (cleaned != null) return cleaned
+        }
+        // Any trailing directed instruction after the person is the
+        // conversation task («واسأله عن المباراة», «وهنئه بالفوز»),
+        // never a reason to wait silently for a first reply.
+        val directed = Regex("\\s+(و(?:اسأله|اسألها|هنئه|هنئها|باركله|باركلها|اعتذرله|اعتذرلها|اشكره|اشكرها|ذكّره|ذكره|طمنه|طمنها|واسيه|واسيها)\\b.+)$")
+            .find(t)?.groupValues?.get(1)?.trim()
+        return directed?.removePrefix("و")?.trim('.', '،', ',')?.ifBlank { null }
     }
     fun wantsSelectAll(text: String): Boolean {
         val t = text.lowercase()
@@ -371,6 +391,10 @@ object IntentRouter {
         var person: String? = handle
         if (person == null) {
             val personPatterns = listOf(
+                // Multi-word names before a directed instruction:
+                // «راسل Aram Aoyal وعرفه عن نفسك» -> person is the full
+                // name, never only its first word.
+                Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|كلّم|حاجي|احكي|احكيله|تحدث مع|تحدث وي|سولف وي|سولف مع)\\s+(?:ل|إلى|الى)?\\s*(.+?)\\s+(?=و(?:عرفه|عرّفه|عرفها|عرّفها|عرّف|عرف|احكيله|حدثه|حدّثه|تكلم|تحدث|سولف|استمر|گول|قول|اسأله|اسألها|هنئه|هنئها|باركله|باركلها|اعتذرله|اشكره|ذكّره|طمنه)\\b)"),
                 Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي|احكي|احكيله)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+(?:\\s+[^\\s،,]+)?)\\s+(?:وگول|وقول|وگله|تقول|[:：\"«])"),
                 Regex("(?:قم\\s+)?(?:بالرد|رد|جاوب)\\s+(?:على|علي|ل|إلى|الى)?\\s*(.+)$"),
                 Regex("(?:راسل|ارسل|أرسل|دز|ابعت|ابعث|كلم|حاجي|احكي|احكيله)\\s+(?:ل|إلى|الى)?\\s*([^\\s،,]+)"),
@@ -395,6 +419,19 @@ object IntentRouter {
             message = message.replace(person, "").trim().ifBlank { message }
         }
         return person to message
+    }
+
+    /** An order naming no app uses آرام's selection, otherwise the one
+     *  verified-connected connector. Connected Telegram alone must never
+     *  leave «راسل فلان» connector-less and silent. */
+    fun effectiveConnectors(
+        selected: List<ConnectorId>,
+        connected: List<ConnectorId>,
+    ): List<ConnectorId> = when {
+        selected.isNotEmpty() -> selected
+        connected.size == 1 -> connected
+        ConnectorId.TELEGRAM in connected -> listOf(ConnectorId.TELEGRAM)
+        else -> connected
     }
 
     fun route(text: String, selected: List<ConnectorId>, stopLatched: Boolean): RouteDecision {
@@ -596,6 +633,8 @@ object TelegramBotLimits {
     const val MTPROTO_NOTE =
         "البوت يشتغل لوحده: يجلب ويفحص SOCKS5 تلقائياً ويبدّله إن مات، " +
             "والمتصل يثبت فقط بنجاح Bot API فعلي بتوكنك."
+    /** Settings shows this one professional line only — no tutorial. */
+    const val PROFESSIONAL_DESCRIPTION = "هوية إيرين الرسمية داخل Telegram."
     fun shouldAutoReply(chatType: String, text: String, botUsername: String, stopped: Boolean): Boolean {
         if (stopped || text.isBlank()) return false
         if (chatType == "private") return true

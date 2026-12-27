@@ -390,6 +390,7 @@ object AgentEngine {
         AppState.clearSetup()
         job?.cancel()
         AppState.activeContract.value = contract
+        AppState.step(ctx, "بدأت تنفيذ أمرك داخل ${contract.connector.displayName}…")
         AgentForegroundService.start(ctx, "ينفذ أمرك داخل ${contract.connector.displayName}")
         job = scope.launch {
             try {
@@ -422,9 +423,17 @@ object AgentEngine {
                 YouTubeEngine.execute(ctx, contract)
             }
             ConnectorId.TELEGRAM, ConnectorId.WHATSAPP, ConnectorId.INSTAGRAM -> {
-                val client = clientFor(ctx, contract.connector) ?: return
+                val client = clientFor(ctx, contract.connector) ?: run {
+                    AppState.addMessage(ctx, false,
+                        "تعذر بدء ${contract.connector.displayName}. لم يُنفذ الأمر.")
+                    return
+                }
                 startLiveBroadcast(contract, "أعمل داخل ${contract.connector.displayName}")
-                val login = client.start()
+                val login = withTimeoutOrNull(150_000) { client.start() } ?: run {
+                    AppState.addMessage(ctx, false,
+                        "انتهت مهلة اتصال ${contract.connector.displayName} أثناء تنفيذ أمرك. لم أدّعِ إرسالاً.")
+                    return
+                }
                 if (login.stage != LoginStage.READY) {
                     AppState.addMessage(ctx, false, login.detail.ifBlank {
                         "سجّل دخولك أولاً من الإعدادات." })

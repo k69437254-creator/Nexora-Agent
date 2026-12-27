@@ -193,12 +193,28 @@ class ConversationExecutor(
                 composeFor(chat, contract, last, historyText(history)).getOrElse {
                     return Outcome(false, chat, failure = "تعذر صياغة الرد: ${it.message}")
                 }
-            } else if (!contract.topic.isNullOrBlank()) {
-                composeFor(chat, contract, "ابدأ المحادثة معه عن: ${contract.topic}",
+            } else {
+                // A messaging order always opens the conversation. The
+                // old null here waited silently forever when the order
+                // carried an instruction instead of literal text/topic
+                // («راسل Aram Aoyal وعرفه عن نفسك» live failure).
+                val instruction = contract.topic?.takeIf { it.isNotBlank() }
+                    ?: "نفّذ أمر آرام وابدأ المحادثة الآن: ${contract.originalOrder}"
+                composeFor(chat, contract,
+                    "ابدأ المحادثة معه الآن. تعليمات آرام: $instruction. اكتب أول رسالة فقط.",
                     historyText(history)).getOrElse {
-                    return Outcome(false, chat, failure = "تعذر صياغة بداية المحادثة: ${it.message}")
+                    // Deterministic opening fallback: brain failure must
+                    // not turn an explicit order into silence.
+                    if (instruction.contains("عرّف بنفسك") ||
+                        contract.originalOrder.contains("عرفه عن نفسك")) {
+                        "هلا ${chat.title}، أنا إيرين، وكيل آرام أويال. أردت أعرّفك بنفسي وأبدأ وياك محادثة."
+                    } else if (!contract.topic.isNullOrBlank()) {
+                        "هلا ${chat.title}، خلينا نحكي عن ${contract.topic}."
+                    } else {
+                        "هلا ${chat.title}، أنا إيرين. شلونك؟"
+                    }
                 }
-            } else null
+            }
 
         if (firstText != null) {
             if (!ContractGuard.replyAllowed(firstText)) {
@@ -250,7 +266,11 @@ class ConversationExecutor(
                     val directed = composeFor(chat, contract,
                         "توجيه آرام الآن، قل للشخص بصياغة طبيعية: ${item.text}",
                         historyText(recent)).getOrNull()
-                    if (directed.isNullOrBlank() || !ContractGuard.replyAllowed(directed)) {
+                        ?.takeIf { ContractGuard.replyAllowed(it) }
+                        // Owner guidance is never dropped: if composing
+                        // fails, his exact directed text is delivered.
+                        ?: item.text.trim()
+                    if (directed.isBlank() || !ContractGuard.replyAllowed(directed)) {
                         onStep("تعذرت صياغة توجيهك، أبقى بمحادثة ${chat.title}.")
                         continue
                     }

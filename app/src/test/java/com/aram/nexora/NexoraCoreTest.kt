@@ -326,6 +326,33 @@ class NexoraCoreTest {
         assertTrue(SmartKey.candidatesFor("whatever").isEmpty())
     }
 
+    @Test fun aramIntroduceOrderExecutesWithFullNameAndConnectedTelegram() {
+        // Live acceptance 2026-12-27: Connected Telegram, no app named,
+        // «راسل Aram Aoyal وعرفه عن نفسك» produced no reply/execution.
+        val selected = IntentRouter.effectiveConnectors(
+            emptyList(), listOf(ConnectorId.TELEGRAM))
+        val d = IntentRouter.route("راسل Aram Aoyal وعرفه عن نفسك", selected, false)
+        assertTrue("$d", d is RouteDecision.Execute)
+        val c = (d as RouteDecision.Execute).contract
+        assertEquals(ConnectorId.TELEGRAM, c.connector)
+        assertEquals("Aram Aoyal", c.person)
+        assertTrue(c.topic!!.contains("عرّف بنفسك"))
+        assertTrue(c.continuous)
+        // Neighbouring general phrasings, not one literal string.
+        for (v in listOf(
+            "راسل سارة محمد وعرّف بنفسك",
+            "كلم أحمد علي واسأله عن المباراة",
+            "راسل مريم خالد وهنئها بالفوز",
+        )) {
+            val r = IntentRouter.route(v, selected, false)
+            assertTrue("$v -> $r", r is RouteDecision.Execute)
+            assertTrue((r as RouteDecision.Execute).contract.person!!.contains(" "))
+            assertFalse(r.contract.topic.isNullOrBlank())
+        }
+        assertEquals("هوية إيرين الرسمية داخل Telegram.",
+            TelegramBotLimits.PROFESSIONAL_DESCRIPTION)
+    }
+
     @Test fun liveVideoChatScenario() {
         // آرام live video 2026-12-27 00:42: هلا / تلجرام / منو انت /
         // المطور / من قام بتطويرك — talk & identity go to the brain,

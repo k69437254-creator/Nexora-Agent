@@ -353,6 +353,13 @@ fun OrveaApp() {
             proxyUsing = false,
             onSettings = { nav = nav.navigate(AppScreen.SETTINGS) },
         )
+        if (nav.screen == AppScreen.CONTROL && nav.miniVisible(stream.streaming)) {
+            MiniLiveWindow(
+                stream = stream,
+                onExpand = { nav = nav.navigate(AppScreen.LIVE) },
+                onClose = { nav = nav.copy(miniDismissed = true) },
+            )
+        }
         Box(Modifier.weight(1f)) {
             AnimatedContent(
                 targetState = nav.screen,
@@ -376,13 +383,6 @@ fun OrveaApp() {
                 }
             }
         }
-        if (nav.miniVisible(stream.streaming)) {
-            MiniLiveWindow(
-                stream = stream,
-                onExpand = { nav = nav.navigate(AppScreen.LIVE) },
-                onClose = { nav = nav.copy(miniDismissed = true) },
-            )
-        }
         BottomBar(nav.screen) { nav = nav.navigate(it) }
     }
     }
@@ -402,7 +402,7 @@ fun Header(screen: AppScreen, labels: List<String>, proxyUsing: Boolean, onSetti
                 Text(
                     when (screen) {
                         AppScreen.CONNECTORS -> AppIdentity.TAGLINE
-                        AppScreen.CONTROL -> "لوحة التحكم"
+                        AppScreen.CONTROL -> ""
                         AppScreen.LIVE -> "غرفة المراقبة"
                         AppScreen.SETTINGS -> "الإعدادات"
                     },
@@ -729,13 +729,6 @@ fun ConnectorsScreen(onOpenControl: () -> Unit, onOpenSettings: () -> Unit) {
                     modifier = Modifier.size(20.dp))
             }
         }
-        item {
-            GhostButton("تحديد الكل") {
-                AppState.selected.value = ConnectorId.entries.toList()
-                AppState.addMessage(ctx, false, "حددت الحسابات. اكتب أمرك.")
-                onOpenControl()
-            }
-        }
     }
 }
 
@@ -935,12 +928,15 @@ fun MessageBubble(msg: ChatMessage) {
 
 private suspend fun handleOrder(ctx: android.content.Context, text: String) {
     AppState.addMessage(ctx, true, text)
-    val selected = AppState.selected.value
+    val connected = AppState.connectors.value.values
+        .filter { it.phase == ConnectorPhase.CONNECTED }.map { it.id }
+    val selected = IntentRouter.effectiveConnectors(AppState.selected.value, connected)
     val active = AppState.activeContract.value
     if (active != null && !IntentRouter.isStop(text) &&
         (active.action == AgentAction.MESSAGE || active.action == AgentAction.REPLY_PERSON)) {
         // آرام directs the running conversation: what to say and/or an
         // image to forward — enters immediately, continuity unbroken.
+        AppState.step(ctx, "وصل توجيهك إلى المحادثة الجارية…")
         AppState.sendGuidance(text, AppState.pendingAttachmentUri.value,
             AppState.pendingAttachmentName.value)
         AppState.pendingAttachmentUri.value = null
@@ -1058,67 +1054,109 @@ private suspend fun handleOrder(ctx: android.content.Context, text: String) {
  */
 
 /**
- * Continuous live VIDEO of the agent's own work surface: a phone-like
- * conversation screen rendered frame by frame (typing dots, moving
- * cursor, scanline, live clock, real bubbles as they arrive) — never a
- * text log, never a still, never آرام's phone screen.
+ * Real broadcast surface: the agent's actual conversation, full-screen
+ * and geometrically fixed. No decorative circle, cursor, scanline or
+ * moving frame — only real messages/status update inside it.
  */
 @Composable
-fun LiveVideoSurface(stream: LiveStream, chat: ProtoChat?, msgs: List<ProtoMessage>, nowMs: Long) {
-    val phase = (nowMs % 2400) / 2400f
+fun LiveBroadcastSurface(
+    stream: LiveStream,
+    chat: ProtoChat?,
+    msgs: List<ProtoMessage>,
+    youtube: YouTubeResult?,
+    modifier: Modifier = Modifier,
+) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(msgs.size, msgs.lastOrNull()?.id) {
+        if (msgs.isNotEmpty()) scroll.animateScrollTo(scroll.maxValue)
+    }
     Box(
-        Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(22.dp))
+        modifier.clip(RoundedCornerShape(24.dp))
             .background(Brush.verticalGradient(listOf(Color(0xFF1B0A10), Color(0xFF0B0B10), Color(0xFF16060A))))
-            .border(1.2.dp, Brush.horizontalGradient(listOf(Crimson, Gold, Crimson)), RoundedCornerShape(22.dp))
+            .border(1.2.dp, Brush.horizontalGradient(listOf(Crimson, Gold, Crimson)), RoundedCornerShape(24.dp))
     ) {
-        Canvas(Modifier.fillMaxSize()) {
-            // moving scanline + drifting glow = unmistakably video
-            val y = size.height * phase
-            drawLine(Red.copy(alpha = 0.35f), androidx.compose.ui.geometry.Offset(0f, y),
-                androidx.compose.ui.geometry.Offset(size.width, y), strokeWidth = 2f)
-            drawCircle(Gold.copy(alpha = 0.10f), radius = size.width * 0.35f,
-                center = androidx.compose.ui.geometry.Offset(size.width * (0.2f + 0.6f * phase), size.height * 0.25f))
-            // agent cursor travelling the surface
-            val cx = size.width * (0.15f + 0.7f * ((nowMs % 3600) / 3600f))
-            val cy = size.height * (0.75f - 0.45f * ((nowMs % 3600) / 3600f))
-            drawCircle(GoldBright, radius = 7f, center = androidx.compose.ui.geometry.Offset(cx, cy))
-            drawCircle(GoldBright.copy(alpha = 0.35f), radius = 16f,
-                center = androidx.compose.ui.geometry.Offset(cx, cy))
-        }
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (stream.streaming) StatusPill("● LIVE", Red) else StatusPill("البث متوقف", Muted)
-                Spacer(Modifier.width(8.dp))
-                Text(chat?.title ?: stream.connector?.displayName ?: "EREN AGENT",
-                    color = Ivory, fontWeight = FontWeight.Black, fontSize = 16.sp,
-                    modifier = Modifier.weight(1f))
-                Text(SimpleDateFormat("hh:mm:ss a", Locale.ENGLISH).format(Date(nowMs)),
-                    color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                if (stream.streaming) StatusPill("● LIVE", Red)
+                else StatusPill("البث متوقف", Muted)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        chat?.title ?: stream.title.ifBlank { "EREN AGENT" },
+                        color = Ivory, fontWeight = FontWeight.Black, fontSize = 17.sp,
+                        maxLines = 1,
+                    )
+                    Text(
+                        stream.connector?.displayName ?: "غرفة المراقبة",
+                        color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
-            if (!stream.streaming) {
-                Text("لا عمل فعلي الآن، فلا بث. من يبدأ الوكيل شغلاً حقيقياً يظهر هنا فيديو لحظة بلحظة.",
-                    color = Muted, fontSize = 14.sp)
-            } else {
-                msgs.takeLast(6).forEach { m ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                        horizontalArrangement = if (m.outgoing) Arrangement.Start else Arrangement.End) {
-                        Text(m.text, color = Ivory, fontSize = 14.sp, lineHeight = 20.sp,
-                            modifier = Modifier.widthIn(max = 300.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
-                                .border(1.dp, if (m.outgoing) Gold.copy(alpha = 0.45f) else Line,
-                                    RoundedCornerShape(16.dp))
-                                .padding(horizontal = 13.dp, vertical = 9.dp))
+            if (youtube != null) {
+                Text(youtube.title, color = Ivory, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                if (youtube.channelTitle.isNotBlank()) {
+                    Text(youtube.channelTitle, color = Muted, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                YouTubeEmbedPlayer(youtube.videoId)
+            } else if (msgs.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            if (stream.streaming) stream.title.ifBlank { "أعمل الآن…" }
+                            else "لا عمل فعلي الآن",
+                            color = Ivory, fontSize = 17.sp, fontWeight = FontWeight.Black,
+                        )
+                        val detail = stream.lines.lastOrNull().orEmpty()
+                        if (detail.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(detail, color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
+                        }
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                val dots = ".".repeat(1 + ((nowMs / 400) % 3).toInt())
-                Text("إيرين يعمل الآن$dots", color = GoldBright, fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold)
-                stream.lines.lastOrNull()?.let {
-                    Text(it, color = Muted, fontSize = 12.sp, maxLines = 1)
+            } else {
+                Column(
+                    Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    msgs.forEach { m ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = if (m.outgoing) Arrangement.Start else Arrangement.End,
+                        ) {
+                            Column(
+                                Modifier.widthIn(max = 320.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
+                                    .border(
+                                        1.dp,
+                                        if (m.outgoing) Gold.copy(alpha = 0.45f) else Line,
+                                        RoundedCornerShape(18.dp),
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
+                                if (!m.outgoing && m.senderName.isNotBlank()) {
+                                    Text(m.senderName, color = GoldBright, fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold)
+                                }
+                                Text(m.text, color = Ivory, fontSize = 15.sp, lineHeight = 22.sp)
+                                if (m.atMs > 0) {
+                                    Text(
+                                        SimpleDateFormat("hh:mm a", Locale.ENGLISH).format(Date(m.atMs)),
+                                        color = Muted, fontSize = 10.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            val status = stream.lines.lastOrNull().orEmpty()
+            if (stream.streaming && status.isNotBlank() && msgs.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(status, color = GoldBright, fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
     }
@@ -1130,191 +1168,47 @@ fun LiveScreen() {
     val stream by AppState.liveStream.collectAsState()
     val active by AppState.activeContract.collectAsState()
     val result by AppState.youtubeResult.collectAsState()
-    val messages by AppState.messages.collectAsState()
+    val liveChat by AppState.liveChat.collectAsState()
+    val liveMessages by AppState.liveMessages.collectAsState()
     var command by remember { mutableStateOf("") }
     var directReply by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            kotlinx.coroutines.delay(120)
-        }
-    }
-    val elapsedSec = if (stream.startedAtMs > 0)
-        ((nowMs - stream.startedAtMs) / 1000).coerceAtLeast(0) else 0
-    val steps = messages.filter { it.isStep }.takeLast(8)
-    val liveChat by AppState.liveChat.collectAsState()
-    val liveMessages by AppState.liveMessages.collectAsState()
-    val liveChats by AppState.liveChats.collectAsState()
 
-    Box(Modifier.fillMaxSize()) {
-    Column(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("غرفة المراقبة", color = Ivory, fontSize = 26.sp,
-                    fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-                if (stream.streaming) StatusPill("LIVE", Red)
-                else StatusPill("البث متوقف", Muted)
-            }
-            PanelCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.LiveTv, contentDescription = null,
-                        tint = if (stream.streaming) Red else Muted)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        stream.title.ifBlank { "بانتظار أمرك" },
-                        color = Ivory, fontWeight = FontWeight.Bold, fontSize = 16.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "${elapsedSec} ثانية" +
-                        (stream.connector?.let { " • ${it.displayName}" } ?: ""),
-                    color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                )
-                if (stream.progressPercent in 0..100) {
-                    Spacer(Modifier.height(10.dp))
-                    Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50))
-                        .background(Panel2)) {
-                        Box(Modifier.fillMaxWidth(stream.progressPercent / 100f).height(8.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Brush.linearGradient(listOf(Gold, GoldBright))))
-                    }
-                    Text("${stream.progressPercent}٪", color = Muted, fontSize = 12.sp)
-                }
-                Spacer(Modifier.height(12.dp))
-                LiveVideoSurface(stream, liveChat, liveMessages, nowMs)
-            }
-            result?.let { video ->
-                PanelCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.PlayCircle, contentDescription = null,
-                            tint = Color(0xFFFF0033))
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(video.title, color = Ivory, fontWeight = FontWeight.Bold)
-                            if (video.channelTitle.isNotBlank()) {
-                                Text(video.channelTitle, color = Muted, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    YouTubeEmbedPlayer(video.videoId)
-                }
-            }
-            liveChat?.let { chat ->
-                PanelCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier.size(42.dp).clip(CircleShape)
-                                .background(connectorColor(chat.let { stream.connector ?: ConnectorId.TELEGRAM }).copy(alpha = 0.16f))
-                                .border(1.dp, Gold.copy(alpha = 0.5f), CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(chat.title.take(1), color = GoldBright,
-                                fontSize = 19.sp, fontWeight = FontWeight.Black)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(chat.title, color = Ivory, fontWeight = FontWeight.Black,
-                                fontSize = 17.sp)
-                            Text("المحادثة التي يعمل عليها الوكيل الآن",
-                                color = Muted, fontSize = 12.sp)
-                        }
-                        if (stream.streaming) StatusPill("LIVE", Red)
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    liveMessages.takeLast(14).forEach { m ->
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                            horizontalArrangement =
-                                if (m.outgoing) Arrangement.Start else Arrangement.End,
-                        ) {
-                            Text(
-                                m.text, color = Ivory, fontSize = 14.sp, lineHeight = 20.sp,
-                                modifier = Modifier.widthIn(max = 320.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (m.outgoing) Color(0xFF2A2118) else Panel2)
-                                    .border(1.dp,
-                                        if (m.outgoing) Gold.copy(alpha = 0.4f) else Line,
-                                        RoundedCornerShape(16.dp))
-                                    .padding(horizontal = 13.dp, vertical = 9.dp),
-                            )
-                        }
-                    }
-                }
-            }
-            if (liveChats.isNotEmpty()) {
-                PanelCard {
-                    Text("محادثات البوت والحساب", color = Ivory,
-                        fontWeight = FontWeight.Black, fontSize = 16.sp)
-                    Text("اضغط أي محادثة لمراقبتها والرد منها.",
-                        color = Muted, fontSize = 12.sp)
-                    Spacer(Modifier.height(8.dp))
-                    liveChats.take(20).forEach { chat ->
-                        Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                                .background(if (liveChat?.id == chat.id) Panel2 else Color.Transparent)
-                                .border(1.dp,
-                                    if (liveChat?.id == chat.id) Gold else Line,
-                                    RoundedCornerShape(14.dp))
-                                .clickable { AgentEngine.openLiveChat(ctx, chat) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(chat.title +
-                                    if (chat.username.isNotBlank()) "  @${chat.username}" else "",
-                                    color = Ivory, fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold)
-                                if (chat.lastMessage.isNotBlank()) {
-                                    Text(chat.lastMessage, color = Muted, fontSize = 12.sp,
-                                        maxLines = 1)
-                                }
-                            }
-                            if (chat.unread > 0) StatusPill("${chat.unread}", Green)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                    }
-                }
-            }
-            if (steps.isNotEmpty()) {
-                PanelCard {
-                    Text("الخطوات", color = Ivory, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(Modifier.height(8.dp))
-                    steps.forEach {
-                        Text(it.text, color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
-                            modifier = Modifier.padding(vertical = 2.dp))
-                    }
-                }
-            }
-        }
-        if (active != null) {
-            Box(Modifier.padding(horizontal = 20.dp)) {
-                GhostButton("توقف", Red) { AgentEngine.stopAll(ctx, "") }
-            }
-        }
-        if (liveChat != null) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        // Broadcast only, full available screen. The two mode buttons
+        // sit at the top, over the broadcast, exactly where آرام pointed.
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LiveBroadcastSurface(
+                stream = stream,
+                chat = liveChat,
+                msgs = liveMessages,
+                youtube = result,
+                modifier = Modifier.fillMaxSize(),
+            )
             Row(
-                Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                Modifier.align(Alignment.TopCenter).padding(top = 52.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                StatusPill(
-                    if (directReply) "رد مباشر إلى ${liveChat?.title}" else "أوامر للوكيل",
-                    if (directReply) Green else GoldBright,
-                )
-                Text(
-                    if (directReply) "بدّل لأوامر الوكيل" else "بدّل لرد مباشر",
-                    color = GoldBright, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { directReply = !directReply }
-                        .padding(vertical = 4.dp),
-                )
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(if (!directReply) Panel2 else Panel)
+                        .border(1.dp, if (!directReply) Gold else Line, RoundedCornerShape(50))
+                        .clickable { directReply = false }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text("أوامر للوكيل", color = if (!directReply) GoldBright else Ivory,
+                        fontSize = 13.sp, fontWeight = FontWeight.Black)
+                }
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(if (directReply) Panel2 else Panel)
+                        .border(1.dp, if (directReply) Green else Line, RoundedCornerShape(50))
+                        .clickable { directReply = true }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text("بدّل لرد مباشر", color = if (directReply) Green else Ivory,
+                        fontSize = 13.sp, fontWeight = FontWeight.Black)
+                }
             }
         }
         Composer(
@@ -1336,33 +1230,32 @@ fun LiveScreen() {
             },
         )
     }
-    }
 }
 
-/** Opaque mini broadcast, only during real work, closable. */
+/** Small LIVE card at the top, under the EREN AGENT header. */
 @Composable
 fun MiniLiveWindow(stream: LiveStream, onExpand: () -> Unit, onClose: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(20.dp)).background(Panel2)
-            .border(1.dp, Red.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
+            .clip(RoundedCornerShape(16.dp)).background(Panel2)
+            .border(1.dp, Red.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
             .clickable { onExpand() }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusPill("LIVE", Red)
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(stream.title.ifBlank { "يعمل الآن…" }, color = Ivory,
-                fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Text(
                 "غرفة المراقبة" +
                     if (stream.progressPercent in 0..100) " • ${stream.progressPercent}٪" else "",
-                color = Muted, fontSize = 11.sp, maxLines = 1,
+                color = Muted, fontSize = 10.sp, maxLines = 1,
             )
         }
         Icon(Icons.Filled.Close, contentDescription = "إخفاء البث", tint = Muted,
-            modifier = Modifier.size(20.dp).clickable { onClose() })
+            modifier = Modifier.size(17.dp).clickable { onClose() })
     }
 }
 
@@ -1555,43 +1448,13 @@ fun SettingsScreen() {
                         Column {
                             Text(identityLabel, color = Green, fontSize = 15.sp,
                                 fontWeight = FontWeight.Black)
-                            Text("يظهر بهذا الاسم والصورة داخل تيليغرام، ومحادثاته بغرفة المراقبة.",
+                            Text(TelegramBotLimits.PROFESSIONAL_DESCRIPTION,
                                 color = Muted, fontSize = 12.sp)
                         }
                     }
                     Spacer(Modifier.height(10.dp))
                 }
-                Text("إنشاء البوت مرة واحدة:", color = Ivory, fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold)
-                Text(
-                    "١) افتح @BotFather بتيليغرام  ٢) أرسل /newbot  " +
-                        "٣) سمّه واختر @username  ٤) ألصق التوكن هنا فقط.",
-                    color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GhostButton("نسخ الاسم EREN AGENT") {
-                        clipboard.setText(AnnotatedString("EREN AGENT"))
-                        telegramStatus = "نُسخ الاسم."
-                    }
-                    GhostButton("نسخ eren_agent_bot") {
-                        clipboard.setText(AnnotatedString("eren_agent_bot"))
-                        telegramStatus = "نُسخ اسم المستخدم المقترح."
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
                 OrveaField("توكن البوت", botToken, password = true) { botToken = it }
-                Text(TelegramBotLimits.NO_PERSONAL, color = Muted, fontSize = 12.sp,
-                    lineHeight = 18.sp)
-                Text(TelegramBotLimits.NOT_STARTED, color = Muted, fontSize = 12.sp,
-                    lineHeight = 18.sp)
-                Text(TelegramBotLimits.MTPROTO_NOTE, color = Muted, fontSize = 12.sp,
-                    lineHeight = 18.sp)
-                Text(
-                    "بس خلّي التوكن وهو يتصل تلقائياً: أجلب وأفحص SOCKS5 " +
-                        "وأبدّله إن مات، دون خيارات بروكسي ودون api_id وapi_hash.",
-                    color = Muted, fontSize = 12.sp, lineHeight = 18.sp,
-                )
                 Spacer(Modifier.height(10.dp))
                 GoldButton("حفظ واتصال البوت") {
                     saveAll()

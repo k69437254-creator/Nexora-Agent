@@ -162,6 +162,62 @@ class ProtocolTest {
         }
     }
 
+    @Test fun introduceOrderOpensConversationNeverSilentWait() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) {
+            val client = FakeClient(chatList = listOf(
+                ProtoChat("9", "Aram Aoyal", "aram")), historyMessages = mutableListOf())
+            var stopped = false
+            val contract = TaskContract("t", "راسل Aram Aoyal وعرفه عن نفسك",
+                ConnectorId.TELEGRAM, person = "Aram Aoyal",
+                action = AgentAction.MESSAGE, continuous = true,
+                topic = IntentRouter.extractTopic("راسل Aram Aoyal وعرفه عن نفسك"))
+            val job = launch {
+                try { executor(client) { stopped }.execute(contract) }
+                catch (e: ConversationStopped) {}
+            }
+            while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
+            assertEquals("9", client.sent.first().first)
+            assertTrue(client.sent.first().second.contains("عرّف بنفسك"))
+            client.arrive("9", "هلا إيرين")
+            while (client.sent.size < 2) kotlinx.coroutines.delay(10)
+            stopped = true; job.join()
+        }
+    }
+
+    @Test fun messageWithoutLiteralTextStillOpens() = runBlocking {
+        val client = FakeClient()
+        val contract = TaskContract("t", "راسل my fish", ConnectorId.TELEGRAM,
+            person = "my fish", action = AgentAction.MESSAGE, continuous = false)
+        val outcome = executor(client).execute(contract)
+        assertTrue(outcome.failure, outcome.ok)
+        assertEquals(1, client.sent.size)
+    }
+
+    @Test fun guidanceDeliveredVerbatimWhenComposeFails() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000) {
+            val client = FakeClient()
+            var stopped = false
+            val guidance = kotlinx.coroutines.flow.MutableSharedFlow<Guidance>(extraBufferCapacity = 8)
+            val contract = TaskContract("t", "راسل my fish واحكيله عن برشلونة",
+                ConnectorId.TELEGRAM, person = "my fish", action = AgentAction.MESSAGE,
+                continuous = true, topic = "برشلونة")
+            var calls = 0
+            val exec = ConversationExecutor(client,
+                composeReply = { _, last, _ ->
+                    calls++
+                    if (calls == 1) Result.success("بداية: $last")
+                    else Result.failure(IllegalStateException("brain down"))
+                },
+                isStopped = { stopped }, guidance = guidance)
+            val job = launch { try { exec.execute(contract) } catch (e: ConversationStopped) {} }
+            while (client.sent.isEmpty()) kotlinx.coroutines.delay(10)
+            guidance.emit(Guidance("المباراة باجر الساعة تسعة"))
+            while (client.sent.size < 2) kotlinx.coroutines.delay(10)
+            assertEquals("المباراة باجر الساعة تسعة", client.sent[1].second)
+            stopped = true; job.join()
+        }
+    }
+
     @Test fun stopEndsSilentContinuousConversation() = runBlocking {
         kotlinx.coroutines.withTimeout(15_000) {
             val client = FakeClient()
