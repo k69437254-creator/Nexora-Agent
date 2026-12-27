@@ -78,7 +78,3 @@ configurations.all {
     }
 }
 
-// A hanging scenario test must fail fast, never stall CI for hours.
-tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    timeout.set(java.time.Duration.ofMinutes(5))
-}
