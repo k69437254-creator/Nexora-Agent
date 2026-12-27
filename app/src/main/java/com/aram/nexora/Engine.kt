@@ -1030,14 +1030,32 @@ object AgentEngine {
      * persisted continuous conversation — all without آرام opening
      * the app. Idempotent; safe to call every minute.
      */
+    private val ensureRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * ANR root fix (آرام 2026-12-27 «EREN AGENT لا يستجيب»): this
+     * entry is called from the main thread (activity, service
+     * onStartCommand, alarm receiver) but touches encrypted storage,
+     * pending queues and client construction. It now returns
+     * immediately and does all work on IO, single-flight so the
+     * minute alarm can never pile work onto a busy main thread.
+     */
     fun ensureBackground(ctx: Context, startService: Boolean = true) {
         val app = ctx.applicationContext
+        if (startService) {
+            AgentForegroundService.start(app, "${AppIdentity.NAME} يعمل بالخلفية")
+        }
+        if (!ensureRunning.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try { ensureBackgroundWork(app) }
+            finally { ensureRunning.set(false) }
+        }
+    }
+
+    private fun ensureBackgroundWork(app: Context) {
         if (!backgroundEnsured) {
             backgroundEnsured = true
             AppState.stopLatched.value = BackgroundState.loadStop(app)
-        }
-        if (startService) {
-            AgentForegroundService.start(app, "${AppIdentity.NAME} يعمل بالخلفية")
         }
         val ready = when (SecretStore.telegramMode(app)) {
             TelegramMode.BOT -> SecretStore.botReady(app)
@@ -1158,9 +1176,6 @@ class AgentForegroundService : Service() {
             .setContentText(text)
             .setSubText("Aram Aoyal")
             .setColor(0xFF8A3324.toInt())
-            .setLargeIcon(runCatching {
-                android.graphics.BitmapFactory.decodeResource(resources, R.drawable.eren_icon)
-            }.getOrNull())
             .setContentIntent(openIntent)
             .addAction(0, "توقف", stopIntent)
             .setOngoing(true)
@@ -1359,10 +1374,6 @@ object ErenNotifier {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setLargeIcon(runCatching {
-                android.graphics.BitmapFactory.decodeResource(
-                    ctx.resources, R.drawable.eren_icon)
-            }.getOrNull())
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))

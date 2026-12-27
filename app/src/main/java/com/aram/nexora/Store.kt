@@ -1022,14 +1022,29 @@ object AppState {
         }.toString())
     }
 
+    // Disk writes never on the caller's thread (ANR root): one
+    // background writer keeps order, main thread only enqueues.
+    private val diskWriter = java.util.concurrent.Executors
+        .newSingleThreadExecutor { r ->
+            Thread(r, "eren-disk").apply { isDaemon = true }
+        }
+
     private fun appendLine(ctx: Context, name: String, line: String) {
-        try {
-            val dir = File(ctx.filesDir, "nexora").apply { mkdirs() }
-            File(dir, name).appendText(line + "\n")
-        } catch (e: Exception) { /* logging must never crash the agent */ }
+        val app = ctx.applicationContext
+        diskWriter.execute {
+            try {
+                val dir = File(app.filesDir, "nexora").apply { mkdirs() }
+                File(dir, name).appendText(line + "\n")
+            } catch (e: Exception) { /* logging must never crash */ }
+        }
     }
 
     fun loadHistory(ctx: Context) {
+        val app = ctx.applicationContext
+        diskWriter.execute { loadHistoryWork(app) }
+    }
+
+    private fun loadHistoryWork(ctx: Context) {
         try {
             val f = File(ctx.filesDir, "nexora/chat.jsonl")
             if (!f.exists()) return
