@@ -183,6 +183,13 @@ object SecretStore {
     /** The pre-switch backup brain (e.g. his Gemini key kept when he
      *  switched to DeepSeek): media routing may use it when the
      *  current brain is text-only. */
+    /** Every brain key ever stored under any known name, so media
+     *  routing finds his proven Gemini key wherever it lives. */
+    fun knownBrainKeys(ctx: Context): List<String> = listOf(
+        "azure_key", "brain_key", "api_key", "deepseek_key",
+        "azure_deepseek_key", "brain_api_key", "key", "brain_backup_key",
+        "gemini_key", "google_key", "gemini_api_key")
+        .map { get(ctx, it) }.filter { it.isNotBlank() }.distinct()
     fun backupBrainConfig(ctx: Context): BrainConfig = BrainConfig(
         get(ctx, "brain_backup_endpoint"), get(ctx, "brain_backup_key"),
         get(ctx, "brain_backup_model"), get(ctx, "brain_backup_provider"))
@@ -720,6 +727,19 @@ object BrainClient {
                 candidates += c
         }
         add(cfg); add(backup)
+        // His proven Gemini key may sit under any stored name while
+        // the current brain is text-only DeepSeek: find it and route
+        // media there automatically, never ask him to link again.
+        for (key in SecretStore.knownBrainKeys(ctx)) {
+            if (SmartKey.isGeminiKey(key)) {
+                add(SecretStore.BrainConfig(
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    key,
+                    if ("gemini" in cfg.model.lowercase()) cfg.model
+                    else "gemini-2.5-flash",
+                    "Google Gemini"))
+            }
+        }
         for (c in listOf(cfg, backup)) {
             if (SmartKey.isGeminiKey(c.key) &&
                 !MediaPolicy.brainSupports(c.provider, c.model, mime)) {
@@ -737,8 +757,7 @@ object BrainClient {
             val current = cfg.provider.ifBlank { "العقل الحالي" }
             val kind = if (mime.startsWith("audio/")) "الصوت" else "الصور"
             return Result.failure(IllegalStateException(
-                "$current (${cfg.model}) عقل نصي فقط ولا يدعم $kind؛ " +
-                    "اربط مفتاح Gemini حتى أشوف وأسمع فعلاً."))
+                "العقل الحالي نصي فقط ولا يدعم $kind."))
         }
         val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
         var last: Result<String>? = null

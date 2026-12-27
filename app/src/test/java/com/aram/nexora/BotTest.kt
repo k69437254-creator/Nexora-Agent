@@ -729,3 +729,27 @@ class GroupDefenseTest {
             "private", "آرام غبي", "someone", ""))
     }
 }
+
+/** آرام live screenshots 2026-12-27 06:55: three acceptance cases. */
+class LiveScreenshotTest {
+    @org.junit.Test fun groupInsultToAramDefendedOnThatMessage() {
+        // «كسخت آرام» / «عير ب آرام» from another account in a group.
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "supergroup", "كسخت آرام", "stranger", ""))
+        org.junit.Assert.assertTrue(GroupDefensePolicy.shouldDefend(
+            "supergroup", "عير ب آرام", "stranger", ""))
+        org.junit.Assert.assertFalse(GroupDefensePolicy.shouldDefend(
+            "supergroup", "آرام صديقي وأحترمه", "stranger", ""))
+    }
+    @org.junit.Test fun mediaFailureLeaksNoInternals() {
+        val msg = MediaPolicy.honestFailure(false,
+            "Azure DeepSeek (DeepSeek-V4-Pro) عقل نصي فقط؛ اربط مفتاح Gemini")
+        org.junit.Assert.assertFalse(msg.contains("DeepSeek"))
+        org.junit.Assert.assertFalse(msg.contains("Gemini"))
+        org.junit.Assert.assertFalse(msg.contains("مفتاح"))
+        org.junit.Assert.assertFalse(msg.contains("Azure"))
+        org.junit.Assert.assertTrue(msg.contains("ما گدرت أشوف الصورة"))
+        val voice = MediaPolicy.honestFailure(true, "provider secret")
+        org.junit.Assert.assertFalse(voice.contains("provider"))
+    }
+}

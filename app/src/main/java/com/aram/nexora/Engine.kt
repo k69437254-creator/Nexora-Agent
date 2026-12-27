@@ -655,6 +655,8 @@ object AgentEngine {
             !SecretStore.introSent(ctx, pending.chatId) &&
             personMemory.isBlank() && historyList.none { it.outgoing }
         if (firstConversation) {
+            // Marked at compose time: a retry can never repeat it.
+            SecretStore.markIntroSent(ctx, pending.chatId)
             reply = IntroPolicy.intro(
                 pending.messageId.toLongOrNull() ?: 0L) + "\n" + reply
         }
@@ -805,6 +807,7 @@ object AgentEngine {
             !SecretStore.introSent(ctx, latest.chatId) &&
             personMemory.isBlank() && historyList.none { it.outgoing }
         if (firstConversation) {
+            SecretStore.markIntroSent(ctx, latest.chatId)
             reply = IntroPolicy.intro(
                 latest.messageId.toLongOrNull() ?: 0L) + "\n" + reply
         }
