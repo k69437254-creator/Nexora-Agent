@@ -814,7 +814,7 @@ private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
-    val isEren = event.kind in setOf("reply", "voice", "photo", "command_result") ||
+    val isEren = event.kind in setOf("reply", "voice", "photo", "command_result", "sticker") ||
         event.who == "إيرين"
     val isSystem = event.kind == "system" || event.kind == "status"
     if (isSystem) {
