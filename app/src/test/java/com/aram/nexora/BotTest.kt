@@ -753,3 +753,22 @@ class LiveScreenshotTest {
         org.junit.Assert.assertFalse(voice.contains("provider"))
     }
 }
+
+/** Background ear death (آرام video 2026-12-27 06:58). */
+class BackgroundEarTest {
+    @org.junit.Test fun deadEarDetectedAndRecovered() {
+        val now = 1_000_000_000L
+        // No successful poll for >90s while listening: recover.
+        org.junit.Assert.assertTrue(BackgroundEarPolicy.shouldRecover(
+            now, now - 120_000, now - 300_000, true, true))
+        // Fresh poll: leave it alone for hours.
+        org.junit.Assert.assertFalse(BackgroundEarPolicy.shouldRecover(
+            now, now - 10_000, now - 300_000, true, true))
+        // Poll job dead outright: recover immediately.
+        org.junit.Assert.assertTrue(BackgroundEarPolicy.shouldRecover(
+            now, now, now, false, true))
+        // Not supposed to listen (stopped/unconfigured): no recovery.
+        org.junit.Assert.assertFalse(BackgroundEarPolicy.shouldRecover(
+            now, 0, 0, false, false))
+    }
+}

@@ -65,7 +65,7 @@ class HttpBotTransport(private val ctx: Context) : BotTransport {
                 as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 10_000
-            conn.readTimeout = if (method == "getUpdates") 40_000 else 15_000
+            conn.readTimeout = if (method == "getUpdates") 20_000 else 15_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(params.toString().toByteArray(Charsets.UTF_8)) }
@@ -194,6 +194,8 @@ class TelegramBotClient(
     override val events: kotlinx.coroutines.flow.SharedFlow<ProtoEvent> = bus.events
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
+    private var earSupervisor: Job? = null
+    @Volatile private var recoveringRoute = false
     @Volatile private var netFails = 0
     @Volatile var lastPollOkMs: Long = 0L
         private set
@@ -325,18 +327,67 @@ class TelegramBotClient(
      * no successful poll for 2 minutes (a live long-poll succeeds
      * at least every ~40s). The heartbeat force-restarts it.
      */
-    fun pollStale(nowMs: Long): Boolean {
-        if (state.stage != LoginStage.READY || !autoPoll) return false
-        if (pollJob?.isActive != true) return true
-        if (lastPollOkMs > 0) return nowMs - lastPollOkMs > 120_000L
-        return pollStartedAtMs > 0 && nowMs - pollStartedAtMs > 180_000L
+    fun pollStale(nowMs: Long): Boolean = BackgroundEarPolicy.shouldRecover(
+        nowMs, lastPollOkMs, pollStartedAtMs, pollJob?.isActive == true,
+        autoPoll && (state.stage == LoginStage.READY ||
+            state.stage == LoginStage.CONNECTING))
+
+    /**
+     * Real ear recovery, not a monitoring message: cancel the dead
+     * poll, restart the Tor route, prove it with getMe, then start
+     * a fresh poll. lastPollOkMs is never masked, so a failed
+     * recovery is retried by the supervisor instead of hidden.
+     */
+    fun forceRestartPolling() {
+        if (recoveringRoute) return
+        recoveringRoute = true
+        pollJob?.cancel(); pollJob = null
+        scope.launch {
+            try {
+                recoverRoute()
+                if (state.stage != LoginStage.READY) runCatching { start() }
+                if (autoPoll && state.stage == LoginStage.READY) startPolling()
+            } finally { recoveringRoute = false }
+        }
     }
 
-    /** Force a fresh poll loop + route proof (background watchdog). */
-    fun forceRestartPolling() {
-        pollJob?.cancel(); pollJob = null
-        lastPollOkMs = System.currentTimeMillis()
-        scope.launch { runCatching { start() } }
+    private suspend fun recoverRoute() {
+        val c = ctx ?: return
+        bus.emit(ProtoEvent.Step("أعيد تشغيل أذن البوت تلقائياً بالخلفية…"))
+        val torOk = TorEmbedded.restart(c) { step ->
+            setState(LoginState(LoginStage.CONNECTING, step))
+        }
+        if (!torOk) {
+            Socks5Auto.invalidate(c)
+            Socks5Auto.ensure(c) { step ->
+                setState(LoginState(LoginStage.CONNECTING, step))
+            }
+        }
+        runCatching {
+            val me = transport.call("getMe", JSONObject()).getJSONObject("result")
+            if (me.optBoolean("is_bot")) {
+                lastPollOkMs = System.currentTimeMillis()
+                identity?.let { id ->
+                    setState(LoginState(LoginStage.READY,
+                        "البوت متصل: ${id.label}", id.label))
+                }
+            }
+        }
+    }
+
+    /** Independent ear supervisor: even if every heartbeat entry is
+     *  throttled by the OEM, the bot client itself revives its poll. */
+    private fun startEarSupervisor() {
+        if (earSupervisor?.isActive == true || !autoPoll) return
+        earSupervisor = scope.launch {
+            while (isActive) {
+                delay(30_000)
+                if (!recoveringRoute &&
+                    pollStale(System.currentTimeMillis())) {
+                    forceRestartPolling()
+                }
+            }
+        }
     }
 
     /**
@@ -375,6 +426,11 @@ class TelegramBotClient(
 
     private suspend fun startLocked(): LoginState {
         if (state.stage == LoginStage.READY && (pollJob?.isActive == true || !autoPoll)) {
+            setState(state)
+            return state
+        }
+        if (state.stage == LoginStage.READY && identity != null && autoPoll) {
+            startPolling()
             setState(state)
             return state
         }
@@ -499,12 +555,13 @@ class TelegramBotClient(
     }
 
     private fun startPolling() {
+        startEarSupervisor()
         if (pollJob?.isActive == true) return
         pollStartedAtMs = System.currentTimeMillis()
         pollJob = scope.launch {
             while (isActive) {
                 try {
-                    pollOnce(timeoutSec = 25); netFails = 0
+                    pollOnce(timeoutSec = 10); netFails = 0
                     lastPollOkMs = System.currentTimeMillis()
                 } catch (e: CancellationException) {
                     throw e
@@ -513,39 +570,28 @@ class TelegramBotClient(
                         setState(LoginState(LoginStage.FAILED, botErrorText(e)))
                         break
                     }
+                    // 5xx/429 through a dying Tor circuit is a route
+                    // failure too, not a reason to loop forever.
+                    if (e.code >= 500 || e.code == 429) {
+                        netFails++
+                        if (netFails >= 3 && ctx != null && !recoveringRoute) {
+                            netFails = 0
+                            recoveringRoute = true
+                            try { recoverRoute() } finally {
+                                recoveringRoute = false
+                            }
+                        }
+                    }
                     delay(3_000)
                 } catch (e: Exception) {
                     // Proxy died mid-poll: swap it automatically and
                     // keep polling; آرام does nothing.
                     netFails++
-                    if (netFails >= 3 && ctx != null) {
+                    if (netFails >= 3 && ctx != null && !recoveringRoute) {
                         netFails = 0
-                        // One terse step per recovery episode; the
-                        // percent/progress detail goes to the login
-                        // detail (bot card + broadcast), never as a
-                        // flood of chat steps, and no proxy address
-                        // is ever shown.
-                        bus.emit(ProtoEvent.Step(
-                            "أعيد تشغيل Tor المدمج تلقائياً…"))
-                        val torOk = TorEmbedded.restart(ctx) { step ->
-                            setState(LoginState(LoginStage.CONNECTING, step))
-                        }
-                        if (!torOk) {
-                            Socks5Auto.invalidate(ctx)
-                            Socks5Auto.ensure(ctx) { step ->
-                                setState(LoginState(LoginStage.CONNECTING, step))
-                            }
-                        }
-                        if (state.stage == LoginStage.CONNECTING) {
-                            // Route recovered (or fallback found):
-                            // prove it with getMe before Connected.
-                            runCatching {
-                                transport.call("getMe", JSONObject())
-                                identity?.let { id ->
-                                    setState(LoginState(LoginStage.READY,
-                                        "البوت متصل: ${id.label}", id.label))
-                                }
-                            }
+                        recoveringRoute = true
+                        try { recoverRoute() } finally {
+                            recoveringRoute = false
                         }
                     }
                     delay(3_000)

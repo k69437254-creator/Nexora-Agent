@@ -1461,9 +1461,21 @@ object AgentEngine {
         // from the heartbeat, without آرام opening anything.
         (clientFor(app, ConnectorId.TELEGRAM) as? TelegramBotClient)
             ?.let { bc ->
-                if (bc.pollStale(System.currentTimeMillis())) {
-                    AppState.step(app, "أعيد تشغيل أذن البوت تلقائياً بالخلفية…")
-                    bc.forceRestartPolling()
+                when {
+                    bc.pollStale(System.currentTimeMillis()) ->
+                        bc.forceRestartPolling()
+                    // A FAILED ear is re-raised by the heartbeat too;
+                    // it must never wait for آرام to open the app.
+                    bc.loginState().stage == LoginStage.FAILED &&
+                        SecretStore.botReady(app) &&
+                        !AppState.stopLatched.value -> {
+                        connectJobs[ConnectorId.TELEGRAM]?.cancel()
+                        connectJobs.remove(ConnectorId.TELEGRAM)
+                        AppState.setConnector(ConnectorState(
+                            ConnectorId.TELEGRAM,
+                            ConnectorPhase.DISCONNECTED, "أعيد الاتصال بالخلفية"))
+                        resumeConfigured(app, ConnectorId.TELEGRAM)
+                    }
                 }
             }
         BackgroundAlarm.scheduleChain(app)

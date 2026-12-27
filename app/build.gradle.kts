@@ -10,8 +10,8 @@ android {
         applicationId = "com.aram.nexora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "2.8.1"
+        versionCode = 42
+        versionName = "2.8.2"
     }
     // Release signing credentials come only from environment variables
     // (GitHub Actions secrets), never from the repository.

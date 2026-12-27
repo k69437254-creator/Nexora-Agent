@@ -1833,3 +1833,23 @@ object GroupDefensePolicy {
         "تجاوزك على آرام ما يمر عندي. أنت الزبالة هنا، وآرام ما ينزل لمستواك. آخر مرة تفتح حلگك عليه.",
     )[(((seed % 3) + 3) % 3).toInt()]
 }
+
+/**
+ * Background ear recovery (آرام live 2026-12-27 06:58: background
+ * worked briefly then died; group messages answered only after he
+ * opened the app, control room looping «أعيد تشغيل أذن البوت»).
+ * The ear is dead when no poll succeeded for 90s while it should be
+ * listening; recovery is route restart + getMe proof + fresh poll,
+ * never a monitoring message alone. Final judge is his live test.
+ */
+object BackgroundEarPolicy {
+    const val STALE_MS = 90_000L
+    fun shouldRecover(nowMs: Long, lastPollOkMs: Long,
+                      pollStartedAtMs: Long, pollActive: Boolean,
+                      shouldListen: Boolean): Boolean {
+        if (!shouldListen) return false
+        if (!pollActive) return true
+        val last = maxOf(lastPollOkMs, pollStartedAtMs)
+        return last > 0 && nowMs - last > STALE_MS
+    }
+}

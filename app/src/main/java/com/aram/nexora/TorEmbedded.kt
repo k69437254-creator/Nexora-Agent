@@ -65,7 +65,9 @@ object TorEmbedded {
 
     private fun torrc(ctx: Context, port: Int): File {
         val base = File(ctx.filesDir, "tor-eren").apply { mkdirs() }
-        val data = File(base, "data").apply { mkdirs() }
+        // Per-port data dir: an orphaned Tor from a killed process
+        // holds its dir lock; a fresh port must not die on it.
+        val data = File(base, "data-$port").apply { mkdirs() }
         val rc = File(base, "torrc")
         rc.writeText(
             """
@@ -213,7 +215,11 @@ object TorEmbedded {
     }
 
     private fun stopLocked() {
-        try { process?.destroy() } catch (e: Exception) { /* already gone */ }
+        try {
+            process?.destroy()
+            if (process?.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) != true)
+                process?.destroyForcibly()
+        } catch (e: Exception) { /* already gone */ }
         process = null
         bootstrapped = false
         lastPercent = 0
