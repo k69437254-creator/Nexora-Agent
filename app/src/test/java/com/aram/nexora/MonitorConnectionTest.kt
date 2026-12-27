@@ -27,4 +27,11 @@ class MonitorConnectionTest {
         assertEquals(listOf("b"), fresh.map { it.id })
         assertEquals(listOf("b", "a"), store.all().map { it.id })
     }
+    @Test fun `صورة المرسل على كل رسائله لا الأخيرة فقط`() {
+        val store = EventStore()
+        store.add(MonitorEvent("in-9-0", 1, "incoming", "Aram Aoyal", "ليش"))
+        store.add(MonitorEvent("in-9-1", 2, "incoming", "Aram Aoyal", "اها"))
+        store.add(MonitorEvent("in-9-2", 3, "incoming", "Aram Aoyal", "هلا", avatar = "QUJD"))
+        assertTrue(store.all().all { it.avatar == "QUJD" })
+    }
 }

@@ -549,6 +549,8 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     onClick = { mode = if (mode == "direct") null else "direct" },
                 )
                 Spacer(Modifier.weight(1f))
+                BatteryPill()
+                Spacer(Modifier.width(4.dp))
                 Text(
                     "الرمز",
                     color = Muted, fontSize = 12.sp,
@@ -826,4 +828,55 @@ private fun formatTime(ts: Long): String? {
 private fun newClientId(): String {
     val bytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
     return "eren-mon-" + bytes.joinToString("") { "%02x".format(it) }
+}
+
+/** حالة استثناء البطارية الحقيقية؛ الضغط يطلب الاستثناء من النظام. */
+@Composable
+private fun BatteryPill() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var exempt by remember {
+        mutableStateOf(
+            runCatching {
+                context.getSystemService(android.os.PowerManager::class.java)
+                    .isIgnoringBatteryOptimizations(context.packageName)
+            }.getOrDefault(false)
+        )
+    }
+    // طلب تلقائي مرة واحدة عند أول دخول الغرفة بلا استثناء.
+    LaunchedEffect(Unit) {
+        if (!exempt) {
+            val prefs = context.getSharedPreferences("eren_monitor", android.content.Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("battery_asked", false)) {
+                prefs.edit().putBoolean("battery_asked", true).apply()
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:" + context.packageName),
+                        )
+                    )
+                }
+            }
+        }
+    }
+    Text(
+        if (exempt) "بطارية ✓" else "بطارية ⚠",
+        color = if (exempt) Green else Red, fontSize = 12.sp,
+        modifier = Modifier.clip(RoundedCornerShape(8.dp))
+            .clickable {
+                exempt = runCatching {
+                    context.getSystemService(android.os.PowerManager::class.java)
+                        .isIgnoringBatteryOptimizations(context.packageName)
+                }.getOrDefault(false)
+                if (!exempt) runCatching {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:" + context.packageName),
+                        )
+                    )
+                }
+            }
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+    )
 }

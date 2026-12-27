@@ -92,7 +92,7 @@ class MqttClient(
         if (granted == 0x80) throw IOException("رفض الوسيط الاشتراك")
 
         // من هنا الاتصال حيّ فعلاً: قراءة مستمرة + نبض keepalive.
-        sock.soTimeout = (keepAliveSec * 1000 * 3) / 2
+        sock.soTimeout = keepAliveSec * 1000 + 15_000
         connected = true
         readerThread = Thread({ readLoop(inp) }, "eren-mqtt-reader").apply {
             isDaemon = true; start()
@@ -125,11 +125,15 @@ class MqttClient(
 
     /** إغلاق مقصود (تغيير رمز الاقتران أو مغادرة الشاشة). */
     fun disconnect() {
+        val wasConnected = connected
         closedByUser = true
         connected = false
         runCatching { writePacket(MqttPackets.disconnect()) }
         closeSocket()
         failPending()
+        // إيقاظ خيط الوسيط المنتظر دائماً، وإلا علقت إعادة الاتصال
+        // حتى فتح التطبيق (جذر فشل 2.9.3 الحي).
+        if (wasConnected) listener?.onDisconnected("أُغلق للاتصال من جديد")
     }
 
     private fun readLoop(inp: InputStream) {
@@ -162,7 +166,7 @@ class MqttClient(
         connected = false
         closeSocket()
         failPending()
-        if (wasConnected && !closedByUser) listener?.onDisconnected(reason)
+        if (wasConnected) listener?.onDisconnected(reason)
     }
 
     private fun pingLoop() {
@@ -188,7 +192,7 @@ class MqttClient(
         connected = false
         closeSocket()
         failPending()
-        if (wasConnected && !closedByUser) listener?.onDisconnected(reason)
+        if (wasConnected) listener?.onDisconnected(reason)
     }
 
     private fun failPending() {

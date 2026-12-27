@@ -28,8 +28,16 @@ class EventStore {
     }
     @Synchronized fun addSnapshot(events: List<MonitorEvent>): List<MonitorEvent> =
         events.filter { add(it) }
-    @Synchronized fun all(): List<MonitorEvent> =
-        byId.values.sortedBy { it.ts }
+    @Synchronized fun all(): List<MonitorEvent> {
+        // صورة المرسل الواحد تظهر على كل رسائله، لا آخرها فقط:
+        // أحدث صورة معروفة لكل اسم تُطبَّق على أحداثه بلا صورة.
+        val avatars = HashMap<String, String>()
+        byId.values.forEach { if (it.avatar.isNotEmpty()) avatars[it.who] = it.avatar }
+        return byId.values.sortedBy { it.ts }.map {
+            if (it.avatar.isEmpty() && avatars.containsKey(it.who))
+                it.copy(avatar = avatars[it.who]!!) else it
+        }
+    }
     @Synchronized fun ids(): Set<String> = byId.keys.toSet()
 }
 
@@ -55,6 +63,10 @@ object MonitorConnection {
         private set
     @Volatile var status: String = "جاري الاتصال بقناة المراقبة…"
         private set
+    /** آخر حزمة وصلت فعلاً من أي وسيط — مراقب الخدمة يكشف الميت. */
+    @Volatile var lastPacketAt: Long = 0L
+        private set
+    @Volatile private var kickGeneration = 0
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -78,6 +90,21 @@ object MonitorConnection {
     @Synchronized
     fun stop() { stopLocked(); code = null }
 
+    /**
+     * ركلة إعادة اتصال فورية: تغيّر الشبكة أو موت صامت يكشفه
+     * مراقب الخدمة. تغلق المقابس الحالية فتخرج خيوط الوسطاء من
+     * الانتظار وتعيد الاتصال بتراجع يبدأ من الصفر، دون فتح التطبيق.
+     */
+    fun kick() {
+        kickGeneration++
+        val current = synchronized(this) { clients.values.toList() }
+        current.forEach { runCatching { it.disconnect() } }
+    }
+
+    /** هل الاتصال ميت صامتاً؟ متصل ظاهرياً بلا حزمة منذ مدة. */
+    fun isStale(nowMs: Long = System.currentTimeMillis()): Boolean =
+        connected && lastPacketAt > 0L && nowMs - lastPacketAt > 40_000L
+
     private fun stopLocked() {
         clients.values.forEach { runCatching { it.disconnect() } }
         clients.clear(); connectedHosts.clear(); connected = false
@@ -97,14 +124,16 @@ object MonitorConnection {
         val eventsTopic = MonitorCrypto.eventsTopic(pairingCode)
         var backoffMs = 500L
         while (code == pairingCode) {
+            val generationAtStart = kickGeneration
             val client = MqttClient(
                 host = host, clientId = "eren-mon-$deviceId-${host.hashCode().toString(16)}",
-                keepAliveSec = 30,
+                keepAliveSec = 20,
             )
             synchronized(this) { clients[host] = client }
             val done = java.util.concurrent.CountDownLatch(1)
             client.listener = object : MqttClient.Listener {
                 override fun onMessage(topic: String, payload: ByteArray) {
+                    lastPacketAt = System.currentTimeMillis()
                     if (topic != eventsTopic) return
                     val json = MonitorCrypto.open(key, String(payload, Charsets.UTF_8)) ?: return
                     when (val incoming = MonitorProtocol.parseIncoming(json)) {
@@ -125,6 +154,7 @@ object MonitorConnection {
             try {
                 client.connectAndSubscribe(eventsTopic, timeoutMs = 8_000)
                 backoffMs = 500L
+                lastPacketAt = System.currentTimeMillis()
                 synchronized(this) {
                     connectedHosts.add(host); connected = true
                     status = "متصل — البث حي"
@@ -148,6 +178,8 @@ object MonitorConnection {
                 emitState()
             }
             if (code != pairingCode) break
+            // ركلة أثناء المحاولة = إعادة فورية بلا انتظار تراجع.
+            if (kickGeneration != generationAtStart) { backoffMs = 500L; continue }
             Thread.sleep(backoffMs)
             backoffMs = minOf(backoffMs * 2, 8_000L)
         }

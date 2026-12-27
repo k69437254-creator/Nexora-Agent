@@ -9,7 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
@@ -21,12 +26,85 @@ import androidx.core.app.NotificationManagerCompat
 class MonitorService : Service(), MonitorConnection.Listener {
     private val seenKey = "notified_ids"
     private var seeded = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var watchdogRunning = false
 
     override fun onCreate() {
         super.onCreate()
         createChannels()
         startForegroundCompat()
         MonitorConnection.addListener(this)
+        acquireWakeLock()
+        registerNetworkCallback()
+        startWatchdog()
+    }
+
+    /**
+     * قفل إيقاظ جزئي: بدونه تنام العملية بالخلفية فيموت نبض
+     * الاتصال وتموت المقابس ولا تعود إلا بفتح التطبيق — جذر
+     * فشل 2.9.3 الحي عند آرام. يُحرَّر عند تدمير الخدمة فقط.
+     */
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "eren:monitor").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    /** تغيّر الشبكة (3G/وايفاي/VPN) = ركلة إعادة اتصال فورية. */
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    MonitorConnection.kick()
+                }
+                override fun onCapabilitiesChanged(
+                    network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        MonitorConnection.kick()
+                    }
+                }
+                override fun onLost(network: Network) {
+                    MonitorConnection.kick()
+                }
+            }
+            networkCallback = callback
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(), callback)
+        }
+    }
+
+    /**
+     * مراقب كل 15 ثانية: اتصال ميت صامتاً (متصل ظاهرياً بلا حزمة
+     * 40 ثانية) يُركَل فوراً، وغير المتصل يُعاد بدؤه — فحص تلقائي
+     * سريع بالخلفية دون فتح التطبيق أبداً.
+     */
+    private fun startWatchdog() {
+        if (watchdogRunning) return
+        watchdogRunning = true
+        Thread({
+            while (watchdogRunning) {
+                try { Thread.sleep(15_000) } catch (e: InterruptedException) { break }
+                if (!watchdogRunning) break
+                val code = PairingStore.load(this)
+                if (code.isNullOrBlank()) continue
+                if (!MonitorConnection.connected) {
+                    MonitorConnection.start(applicationContext, code)
+                    MonitorConnection.kick()
+                } else if (MonitorConnection.isStale()) {
+                    MonitorConnection.kick()
+                }
+            }
+        }, "eren-monitor-watchdog").apply { isDaemon = true; start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -40,8 +118,22 @@ class MonitorService : Service(), MonitorConnection.Listener {
     }
 
     override fun onDestroy() {
+        watchdogRunning = false
+        networkCallback?.let { cb ->
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)
+                    .unregisterNetworkCallback(cb)
+            }
+        }
+        runCatching { wakeLock?.release() }
         MonitorConnection.removeListener(this)
         super.onDestroy()
+    }
+
+    /** أزالها النظام من المهام الأخيرة: تعود وحدها. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        runCatching { start(applicationContext) }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -92,7 +184,7 @@ class MonitorService : Service(), MonitorConnection.Listener {
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+        val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(event.who.ifBlank { "رسالة لإيرين" })
             .setContentText(event.text)
@@ -101,10 +193,17 @@ class MonitorService : Service(), MonitorConnection.Listener {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setContentIntent(open)
-            .build()
+        if (event.avatar.isNotEmpty()) {
+            runCatching {
+                val bytes = android.util.Base64.decode(
+                    event.avatar, android.util.Base64.DEFAULT)
+                android.graphics.BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.size)?.let { builder.setLargeIcon(it) }
+            }
+        }
         runCatching {
             NotificationManagerCompat.from(this)
-                .notify(event.id.hashCode(), notification)
+                .notify(event.id.hashCode(), builder.build())
         }
     }
 
