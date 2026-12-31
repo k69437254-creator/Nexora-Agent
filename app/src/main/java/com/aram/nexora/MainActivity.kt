@@ -1006,7 +1006,7 @@ private fun AvatarCircle(
                 modifier = Modifier.fillMaxSize(),
             )
             bitmap != null -> Image(
-                bitmap = bitmap,
+                bitmap = bitmap!!,
                 contentDescription = event.who,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
