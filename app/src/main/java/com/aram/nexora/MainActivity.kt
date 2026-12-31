@@ -475,12 +475,26 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     var replyTarget by remember(code) { mutableStateOf<MonitorEvent?>(null) }
     var menuEvent by remember(code) { mutableStateOf<MonitorEvent?>(null) }
     var followLatest by remember(code) { mutableStateOf(true) }
+    var tab by remember(code) { mutableStateOf("private") }
+    var chats by remember(code) { mutableStateOf<List<MonitorChat>>(emptyList()) }
+    var selectedChat by remember(code) { mutableStateOf<MonitorChat?>(null) }
     val listState = rememberLazyListState()
-    val visibleEvents = remember(events, searchQuery, personFilter) {
+    val tabChats = remember(tab, chats, events, searchQuery, searchOpen) {
+        val all = ChatTabs.chatsFor(tab, chats, events)
+        if (searchOpen && searchQuery.isNotBlank()) {
+            val q = MonitorSearch.norm(searchQuery)
+            all.filter { MonitorSearch.norm(it.title).contains(q) ||
+                MonitorSearch.norm(it.username).contains(q) }
+        } else all
+    }
+    val visibleEvents = remember(events, searchQuery, personFilter, selectedChat) {
+        val sc = selectedChat
+        val base = if (sc != null) ChatTabs.eventsFor(sc, events) else events
         val pf = personFilter
-        if (pf != null) MonitorSearch.personOnly(events, pf)
-        else if (searchOpen) MonitorSearch.visible(events, searchQuery)
-        else events
+        if (pf != null) MonitorSearch.personOnly(base, pf)
+        else if (searchOpen && sc != null)
+            MonitorSearch.visible(base, searchQuery)
+        else base
     }
     val atBottom by remember {
         derivedStateOf { !listState.canScrollForward }
@@ -493,6 +507,11 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
             override fun onEvents(all: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean) {
                 scope.launch(Dispatchers.Main) {
                     if (events != all) events = all
+                }
+            }
+            override fun onChats(newChats: List<MonitorChat>) {
+                scope.launch(Dispatchers.Main) {
+                    if (chats != newChats) chats = newChats
                 }
             }
             override fun onState(isConnected: Boolean, newStatus: String) {
@@ -529,14 +548,21 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         }
     }
 
-    BackHandler(enabled = mode != null || searchOpen || personFilter != null) {
-        mode = null; replyTarget = null; searchOpen = false
-        searchQuery = ""; personFilter = null
+    BackHandler(enabled = mode != null || searchOpen ||
+        personFilter != null || selectedChat != null) {
+        if (selectedChat != null && mode == null && !searchOpen &&
+            personFilter == null) {
+            selectedChat = null; replyTarget = null
+        } else {
+            mode = null; replyTarget = null; searchOpen = false
+            searchQuery = ""; personFilter = null
+        }
     }
 
     fun send() {
         val text = draft.trim()
-        val currentMode = mode ?: return
+        val currentMode = mode ?: if (selectedChat != null) "chat_send"
+            else return
         if (text.isEmpty() || sending) return
         if (!connected) {
             sendStatus = "مو متصل بقناة المراقبة — ما انرسل شي. انتظر رجوع الاتصال."
@@ -546,7 +572,9 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         sendStatus = null
         scope.launch(Dispatchers.IO) {
             val ack = CompletableDeferred<Boolean>()
-            MonitorConnection.publishCommand(text, currentMode, replyTarget) { ok ->
+            MonitorConnection.publishCommand(
+                text, currentMode, replyTarget,
+                if (currentMode == "chat_send") selectedChat else null) { ok ->
                 if (!ack.isCompleted) ack.complete(ok)
             }
             val ok = withTimeoutOrNull(12_000L) { ack.await() } ?: false
@@ -555,6 +583,9 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 if (ok) {
                     draft = ""
                     sendStatus = when {
+                        currentMode == "chat_send" ->
+                            "انرسلت رسالتك إلى " +
+                                (selectedChat?.title ?: "") + " ✓"
                         replyTarget != null ->
                             "انرسل ردك إلى " + (replyTarget?.who ?: "") + " ✓"
                         currentMode == "order" -> "وصل الأمر لقناة المراقبة ✓"
@@ -585,12 +616,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     active = mode == "order",
                     onClick = { mode = if (mode == "order") null else "order" },
                 )
-                Spacer(Modifier.width(8.dp))
-                SmallPill(
-                    text = "بدّل لرد مباشر",
-                    active = mode == "direct",
-                    onClick = { mode = if (mode == "direct") null else "direct" },
-                )
+
                 Spacer(Modifier.weight(1f))
                 IconButton(
                     onClick = { searchOpen = !searchOpen; if (!searchOpen) searchQuery = "" },
@@ -626,6 +652,43 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Line.copy(alpha = 0.6f)))
+            // تقسيم الشات: خاص / مجموعات / قنوات.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("private" to "الخاص", "group" to "المجموعات",
+                       "channel" to "القنوات").forEach { (key, label) ->
+                    Box(Modifier.weight(1f)) {
+                        SmallPill(text = label, active = tab == key) {
+                            tab = key; selectedChat = null
+                            personFilter = null; replyTarget = null
+                            followLatest = true
+                        }
+                    }
+                }
+            }
+            selectedChat?.let { sc ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SmallPill(text = "‹ رجوع", active = false) {
+                        selectedChat = null; replyTarget = null
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(sc.title, color = GoldBright, fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold, maxLines = 1)
+                        if (sc.username.isNotEmpty())
+                            Text("@" + sc.username, color = Muted,
+                                fontSize = 11.sp, maxLines = 1)
+                    }
+                    if (!sc.canPost)
+                        Text("بلا صلاحية نشر", color = Red, fontSize = 11.sp)
+                }
+            }
             if (searchOpen) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -670,8 +733,42 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     }
                 }
             }
-            // البث نفسه: أحداث المحادثات وردود إيرين داخل الإطار.
-            if (visibleEvents.isEmpty()) {
+            // قائمة محادثات التبويب، والضغط يفتح المحادثة نفسها.
+            if (selectedChat == null) {
+                if (tabChats.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center) {
+                        Text(
+                            when (tab) {
+                                "private" -> "لا محادثات خاصة بعد. أول ما " +
+                                    "يراسل شخص إيرين بالخاص تظهر هنا."
+                                "group" -> "لا مجموعات بعد. أول ما ينضاف " +
+                                    "إيرين لمجموعة تظهر هنا."
+                                else -> "لا قنوات أدمن بعد. أول ما يصير " +
+                                    "إيرين أدمن بقناة تظهر هنا."
+                            },
+                            color = Muted, fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 32.dp),
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(tabChats.size,
+                            key = { i -> tabChats[i].chatId },
+                            contentType = { "chat" }) { i ->
+                            ChatRow(tabChats[i]) {
+                                selectedChat = tabChats[i]
+                                followLatest = true
+                            }
+                        }
+                    }
+                }
+            } else if (visibleEvents.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -779,13 +876,15 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     }
                 }
             }
-            // حقل الإرسال يظهر باختيار أحد الزرين فقط.
-            if (mode != null) {
+            // حقل الإرسال: داخل محادثة دائماً (آرام يراسل/ينشر بنفسه)،
+            // وخارجها بأمر الوكيل فقط.
+            if (mode != null || selectedChat != null) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { mode = null; replyTarget = null },
+                    if (mode != null) IconButton(
+                        onClick = { mode = null; replyTarget = null },
                         modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Filled.Close, contentDescription = "إغلاق", tint = Muted)
                     }
@@ -797,7 +896,9 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                                 when {
                                     replyTarget != null -> "اكتب ردك له بنفسك…"
                                     mode == "order" -> "اكتب أمرك لإيرين…"
-                                    else -> "اكتب الرد المباشر…"
+                                    selectedChat?.chatType == "channel" ->
+                                        "اكتب منشورك بالقناة…"
+                                    else -> "اكتب رسالتك بنفسك…"
                                 },
                                 color = Muted,
                             )
@@ -867,6 +968,45 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
 }
 
 @Composable
+private fun ChatRow(chat: MonitorChat, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+            .background(Brush.verticalGradient(
+                listOf(Color(0xE6262229), Color(0xE6141218))))
+            .border(0.9.dp, Line.copy(alpha = 0.9f),
+                RoundedCornerShape(18.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(44.dp).clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(Panel2, Bg2)))
+                .border(1.2.dp, Gold.copy(alpha = 0.8f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(chat.title.trim().firstOrNull()?.toString() ?: "؟",
+                color = GoldBright, fontSize = 18.sp,
+                fontWeight = FontWeight.Black)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(chat.title, color = Ivory, fontSize = 15.sp,
+                fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(
+                chat.lastText.ifEmpty {
+                    if (chat.username.isNotEmpty()) "@" + chat.username
+                    else "افتح المحادثة وراسل بنفسك"
+                },
+                color = Muted, fontSize = 12.sp, maxLines = 1)
+        }
+        formatTime(chat.lastTs)?.let {
+            Text(it, color = Muted.copy(alpha = 0.85f), fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
 private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.clip(RoundedCornerShape(50))
@@ -895,7 +1035,7 @@ private fun EventBubble(
     val isOwner = event.kind == "owner_reply"
     val isEren = isOwner || event.kind in
         setOf("reply", "voice", "photo", "command_result", "sticker") ||
-        event.who == "إيرين"
+        (event.who == "إيرين" && event.kind != "channel_post")
     val isSystem = event.kind == "system" || event.kind == "status"
     if (isSystem) {
         Text(

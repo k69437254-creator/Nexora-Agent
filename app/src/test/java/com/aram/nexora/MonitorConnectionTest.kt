@@ -92,3 +92,40 @@ class MonitorPersonAndTimeTest {
         assertEquals("laith", obj.getString("target_username"))
     }
 }
+
+class ChatTabsTest {
+    private fun ev(id: String, kind: String, who: String, chatId: Long?,
+                   title: String = "", type: String = "", ts: Long = 1) =
+        MonitorEvent(id, ts, kind, who, "نص", chatId = chatId,
+            chatTitle = title, chatType = type)
+
+    @org.junit.Test fun splitsPrivateGroupChannel() {
+        val events = listOf(
+            ev("1", "incoming", "Laith", 777),
+            ev("2", "incoming", "H", -1001, "گروبنا"),
+            ev("3", "channel_post", "قناتنا", -1002, "قناتنا", "channel"),
+            ev("4", "reply", "إيرين", 777, type = "private", ts = 2),
+        )
+        val chats = listOf(
+            MonitorChat(-1002, "channel", "قناتنا", "ch", true, 5, "منشور"),
+            MonitorChat(-1009, "channel", "قناة ثانية", "", true, 4, ""),
+        )
+        org.junit.Assert.assertEquals(listOf(777L),
+            ChatTabs.chatsFor("private", chats, events).map { it.chatId })
+        org.junit.Assert.assertEquals(listOf(-1001L),
+            ChatTabs.chatsFor("group", chats, events).map { it.chatId })
+        org.junit.Assert.assertEquals(listOf(-1002L, -1009L),
+            ChatTabs.chatsFor("channel", chats, events).map { it.chatId })
+        org.junit.Assert.assertEquals(2, ChatTabs.eventsFor(
+            MonitorChat(777, "private", "Laith"), events).size)
+    }
+
+    @org.junit.Test fun chatSendCommandCarriesTargetChat() {
+        val json = MonitorProtocol.buildCommand(
+            "c1", 1L, "منشور", "chat_send", null,
+            MonitorChat(-1002, "channel", "قناتنا", "ch"))
+        org.junit.Assert.assertTrue(json.contains("\"chat_send\""))
+        org.junit.Assert.assertTrue(json.contains("-1002"))
+        org.junit.Assert.assertTrue(json.contains("channel"))
+    }
+}

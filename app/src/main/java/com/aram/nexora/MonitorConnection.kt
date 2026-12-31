@@ -64,6 +64,50 @@ object MonitorSearch {
     }
 }
 
+/** تقسيم الشات: خاص/مجموعات/قنوات، من سجل الخادم والأحداث. */
+object ChatTabs {
+    fun typeOf(event: MonitorEvent): String = when {
+        event.chatType in setOf("private", "group", "channel") ->
+            event.chatType
+        event.kind == "channel_post" -> "channel"
+        (event.chatId ?: 0L) > 0L -> "private"
+        event.chatTitle.isNotEmpty() -> "group"
+        else -> "group"
+    }
+    fun chatsFor(tab: String, chats: List<MonitorChat>,
+                 events: List<MonitorEvent>): List<MonitorChat> {
+        val byId = LinkedHashMap<Long, MonitorChat>()
+        chats.filter { it.chatType == tab }.forEach { byId[it.chatId] = it }
+        // أحداث بلا سجل (قديمة/جديدة) تظهر محادثتها أيضاً.
+        events.forEach { e ->
+            val cid = e.chatId ?: return@forEach
+            if (typeOf(e) != tab) return@forEach
+            val old = byId[cid]
+            val title = when {
+                tab == "private" && e.kind == "incoming" -> e.who
+                e.chatTitle.isNotEmpty() -> e.chatTitle
+                old != null -> old.title
+                tab == "private" -> e.who
+                else -> "محادثة"
+            }
+            byId[cid] = MonitorChat(
+                chatId = cid, chatType = tab,
+                title = old?.title?.ifEmpty { title } ?: title,
+                username = old?.username?.ifEmpty { e.username }
+                    ?: e.username,
+                canPost = old?.canPost ?: true,
+                lastTs = maxOf(old?.lastTs ?: 0L, e.ts),
+                lastText = if (e.ts >= (old?.lastTs ?: 0L)) e.text
+                    else old?.lastText ?: "",
+            )
+        }
+        return byId.values.sortedByDescending { it.lastTs }
+    }
+    fun eventsFor(chat: MonitorChat,
+                  events: List<MonitorEvent>): List<MonitorEvent> =
+        events.filter { it.chatId == chat.chatId }
+}
+
 /** وقت عربي بنظام 12 ساعة بأرقام عربية وصباحاً/مساءً. */
 object MonitorTime {
     fun format(ts: Long, timeZone: java.util.TimeZone =
@@ -97,6 +141,7 @@ class EventStore {
                 chatId = event.chatId ?: old.chatId,
                 messageId = event.messageId ?: old.messageId,
                 chatTitle = event.chatTitle.ifEmpty { old.chatTitle },
+                chatType = event.chatType.ifEmpty { old.chatType },
             )
             if (merged != old) { byId[event.id] = merged; return true }
             return false
@@ -130,11 +175,14 @@ object MonitorConnection {
     interface Listener {
         fun onEvents(events: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean)
         fun onState(connected: Boolean, status: String)
+        fun onChats(chats: List<MonitorChat>) {}
     }
 
     private val brokers = listOf("broker.emqx.io", "broker-cn.emqx.io")
     private val listeners = CopyOnWriteArrayList<Listener>()
     private val store = EventStore()
+    @Volatile private var chatList: List<MonitorChat> = emptyList()
+    fun chats(): List<MonitorChat> = chatList
     private val clients = HashMap<String, MqttClient>()
     private val connectedHosts = HashSet<String>()
     @Volatile private var code: String? = null
@@ -152,6 +200,7 @@ object MonitorConnection {
     fun addListener(listener: Listener) {
         listeners.add(listener)
         listener.onEvents(store.all(), emptyList(), true)
+        listener.onChats(chatList)
         listener.onState(connected, status)
     }
     fun removeListener(listener: Listener) { listeners.remove(listener) }
@@ -224,6 +273,12 @@ object MonitorConnection {
                     val json = MonitorCrypto.open(key, String(payload, Charsets.UTF_8)) ?: return
                     when (val incoming = MonitorProtocol.parseIncoming(json)) {
                         is MonitorProtocol.Incoming.Snapshot -> {
+                            if (incoming.chats.isNotEmpty() &&
+                                incoming.chats != chatList) {
+                                chatList = incoming.chats
+                                listeners.forEach {
+                                    runCatching { it.onChats(chatList) } }
+                            }
                             val fresh = store.addSnapshot(incoming.events)
                             if (fresh.isNotEmpty()) emit(fresh, true)
                         }
@@ -283,6 +338,7 @@ object MonitorConnection {
     /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */
     fun publishCommand(text: String, mode: String,
                        target: MonitorEvent? = null,
+                       targetChat: MonitorChat? = null,
                        onResult: (Boolean) -> Unit) {
         val pairingCode = code ?: return onResult(false)
         val targets = synchronized(this) {
@@ -292,7 +348,7 @@ object MonitorConnection {
         val id = "cmd-" + System.currentTimeMillis() + "-" +
             SecureRandom().nextInt(1_000_000)
         val json = MonitorProtocol.buildCommand(
-            id, System.currentTimeMillis(), text, mode, target)
+            id, System.currentTimeMillis(), text, mode, target, targetChat)
         val wire = MonitorCrypto.seal(MonitorCrypto.deriveKey(pairingCode), json)
             .toByteArray(Charsets.UTF_8)
         val topic = MonitorCrypto.cmdTopic(pairingCode)

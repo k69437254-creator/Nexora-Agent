@@ -174,6 +174,18 @@ data class MonitorEvent(
     val chatId: Long? = null,
     val messageId: Long? = null,
     val chatTitle: String = "",
+    val chatType: String = "",
+)
+
+/** محادثة بسجل التطبيق: خاص/مجموعة/قناة أدمن. */
+data class MonitorChat(
+    val chatId: Long,
+    val chatType: String,
+    val title: String,
+    val username: String = "",
+    val canPost: Boolean = true,
+    val lastTs: Long = 0L,
+    val lastText: String = "",
 )
 
 object MonitorProtocol {
@@ -181,7 +193,8 @@ object MonitorProtocol {
     /** نتيجة فك رسالة واردة من قناة الأحداث. */
     sealed interface Incoming {
         data class Single(val event: MonitorEvent) : Incoming
-        data class Snapshot(val events: List<MonitorEvent>) : Incoming
+        data class Snapshot(val events: List<MonitorEvent>,
+                            val chats: List<MonitorChat> = emptyList()) : Incoming
         data object Invalid : Incoming
     }
 
@@ -198,7 +211,22 @@ object MonitorProtocol {
                 val item = arr.optJSONObject(i) ?: continue
                 parseEvent(item)?.let { events.add(it) }
             }
-            return Incoming.Snapshot(events)
+            val chats = ArrayList<MonitorChat>()
+            val carr = obj.optJSONArray("chats")
+            if (carr != null) for (i in 0 until carr.length()) {
+                val c = carr.optJSONObject(i) ?: continue
+                if (!c.has("chat_id")) continue
+                chats.add(MonitorChat(
+                    chatId = c.optLong("chat_id"),
+                    chatType = c.optString("chat_type"),
+                    title = c.optString("title"),
+                    username = c.optString("username"),
+                    canPost = c.optBoolean("can_post", true),
+                    lastTs = c.optLong("last_ts", 0L),
+                    lastText = c.optString("last_text"),
+                ))
+            }
+            return Incoming.Snapshot(events, chats)
         }
         val event = parseEvent(obj) ?: return Incoming.Invalid
         return Incoming.Single(event)
@@ -224,6 +252,7 @@ object MonitorProtocol {
             messageId = if (obj.has("message_id") && !obj.isNull("message_id"))
                 obj.optLong("message_id") else null,
             chatTitle = obj.optString("chat_title"),
+            chatType = obj.optString("chat_type"),
         )
     }
 
@@ -231,18 +260,28 @@ object MonitorProtocol {
     fun buildCommand(
         id: String, ts: Long, text: String, mode: String,
         target: MonitorEvent? = null,
+        targetChat: MonitorChat? = null,
     ): String {
-        require(mode == "order" || mode == "direct") { "mode must be order|direct" }
+        require(mode in setOf("order", "direct", "chat_send")) {
+            "mode must be order|direct|chat_send" }
         val obj = JSONObject()
             .put("id", id)
             .put("ts", ts)
             .put("text", text)
             .put("mode", mode)
-        if (target?.chatId != null) {
+        if (targetChat != null) {
+            obj.put("target_chat_id", targetChat.chatId)
+            obj.put("target_chat_type", targetChat.chatType)
+            obj.put("target_chat_title", targetChat.title)
+            obj.put("target_name", targetChat.title)
+            obj.put("target_username", targetChat.username)
+        } else if (target?.chatId != null) {
             obj.put("target_chat_id", target.chatId)
             target.messageId?.let { obj.put("target_message_id", it) }
             obj.put("target_name", target.who)
             obj.put("target_username", target.username)
+            obj.put("target_chat_type", target.chatType)
+            obj.put("target_chat_title", target.chatTitle)
         }
         return obj.toString()
     }
