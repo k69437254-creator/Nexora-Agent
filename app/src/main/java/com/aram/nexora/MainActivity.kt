@@ -13,6 +13,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,10 +52,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,9 +85,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private val Bg = Color(0xFF050506)
 private val Bg2 = Color(0xFF0B0B0E)
@@ -463,7 +462,7 @@ private fun PairingScreen(
 @Composable
 private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val events = remember(code) { mutableStateListOf<MonitorEvent>() }
+    var events by remember(code) { mutableStateOf<List<MonitorEvent>>(emptyList()) }
     var connected by remember(code) { mutableStateOf(false) }
     var status by remember(code) { mutableStateOf("جاري الاتصال بقناة المراقبة…") }
     var mode by remember(code) { mutableStateOf<String?>(null) }
@@ -472,17 +471,19 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     var sendStatus by remember(code) { mutableStateOf<String?>(null) }
     var searchOpen by remember(code) { mutableStateOf(false) }
     var searchQuery by remember(code) { mutableStateOf("") }
-    var searchPos by remember(code) { mutableStateOf(0) }
+    var personFilter by remember(code) { mutableStateOf<MonitorEvent?>(null) }
+    var replyTarget by remember(code) { mutableStateOf<MonitorEvent?>(null) }
+    var menuEvent by remember(code) { mutableStateOf<MonitorEvent?>(null) }
+    var followLatest by remember(code) { mutableStateOf(true) }
     val listState = rememberLazyListState()
-    val searchHits = remember(events.size, searchQuery) {
-        MonitorSearch.matches(events, searchQuery)
+    val visibleEvents = remember(events, searchQuery, personFilter) {
+        val pf = personFilter
+        if (pf != null) MonitorSearch.personOnly(events, pf)
+        else if (searchOpen) MonitorSearch.visible(events, searchQuery)
+        else events
     }
-    val highlightIndex = searchHits.getOrNull(
-        if (searchHits.isEmpty()) 0 else searchPos.mod(searchHits.size))
     val atBottom by remember {
-        derivedStateOf {
-            events.isEmpty() || !listState.canScrollForward
-        }
+        derivedStateOf { !listState.canScrollForward }
     }
 
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -491,7 +492,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         val listener = object : MonitorConnection.Listener {
             override fun onEvents(all: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean) {
                 scope.launch(Dispatchers.Main) {
-                    events.clear(); events.addAll(all)
+                    if (events != all) events = all
                 }
             }
             override fun onState(isConnected: Boolean, newStatus: String) {
@@ -504,10 +505,13 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         onDispose { MonitorConnection.removeListener(listener) }
     }
 
-    LaunchedEffect(events.size) {
-        if (events.isNotEmpty() && !searchOpen)
-            listState.scrollToItem(LatestScroll.targetIndex(events.size), LatestScroll.TARGET_OFFSET)
+    LaunchedEffect(visibleEvents.size, personFilter, searchQuery) {
+        if (visibleEvents.isNotEmpty() && followLatest)
+            listState.scrollToItem(
+                LatestScroll.targetIndex(visibleEvents.size),
+                LatestScroll.TARGET_OFFSET)
     }
+    LaunchedEffect(atBottom) { if (atBottom) followLatest = true }
     // طلب استثناء البطارية مرة واحدة صامتاً (بلا عبارة بالواجهة).
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("eren_monitor", android.content.Context.MODE_PRIVATE)
@@ -525,7 +529,10 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         }
     }
 
-    BackHandler(enabled = mode != null || searchOpen) { mode = null; searchOpen = false; searchQuery = "" }
+    BackHandler(enabled = mode != null || searchOpen || personFilter != null) {
+        mode = null; replyTarget = null; searchOpen = false
+        searchQuery = ""; personFilter = null
+    }
 
     fun send() {
         val text = draft.trim()
@@ -539,7 +546,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         sendStatus = null
         scope.launch(Dispatchers.IO) {
             val ack = CompletableDeferred<Boolean>()
-            MonitorConnection.publishCommand(text, currentMode) { ok ->
+            MonitorConnection.publishCommand(text, currentMode, replyTarget) { ok ->
                 if (!ack.isCompleted) ack.complete(ok)
             }
             val ok = withTimeoutOrNull(12_000L) { ack.await() } ?: false
@@ -547,11 +554,13 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 sending = false
                 if (ok) {
                     draft = ""
-                    sendStatus = if (currentMode == "order") {
-                        "وصل الأمر لقناة المراقبة ✓"
-                    } else {
-                        "وصل الرد المباشر لقناة المراقبة ✓"
+                    sendStatus = when {
+                        replyTarget != null ->
+                            "انرسل ردك إلى " + (replyTarget?.who ?: "") + " ✓"
+                        currentMode == "order" -> "وصل الأمر لقناة المراقبة ✓"
+                        else -> "وصل الرد المباشر لقناة المراقبة ✓"
                     }
+                    replyTarget = null
                 } else {
                     sendStatus = "فشل الإرسال — ما وصل شي. تأكد من الاتصال وحاول مجدداً."
                 }
@@ -624,8 +633,8 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 ) {
                     OutlinedTextField(
                         value = searchQuery,
-                        onValueChange = { searchQuery = it; searchPos = 0 },
-                        placeholder = { Text("ابحث بالرسائل أو الأسماء…", color = Muted) },
+                        onValueChange = { searchQuery = it; personFilter = null; followLatest = true },
+                        placeholder = { Text("ابحث باسم مستخدم شخص…", color = Muted) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(16.dp),
@@ -638,28 +647,31 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        if (searchQuery.isBlank()) "" else
-                            "${if (searchHits.isEmpty()) 0 else searchPos.mod(searchHits.size) + 1}/${searchHits.size}",
-                        color = if (searchHits.isEmpty()) Red else GoldBright,
+                        if (searchQuery.isBlank()) "" else "${visibleEvents.size}",
+                        color = if (visibleEvents.isEmpty()) Red else GoldBright,
                         fontSize = 13.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, softWrap = false,
                     )
-                    Spacer(Modifier.width(4.dp))
-                    SmallPill(text = "التالي", active = false) {
-                        if (searchHits.isNotEmpty()) {
-                            searchPos = (searchPos + 1).mod(searchHits.size)
-                            scope.launch { listState.animateScrollToItem(searchHits[searchPos]) }
-                        }
-                    }
-                }
-                LaunchedEffect(searchHits, searchOpen) {
-                    if (searchOpen && searchHits.isNotEmpty())
-                        listState.animateScrollToItem(searchHits.first())
                 }
             }
 
+            personFilter?.let { pf ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "رسائل " + pf.who +
+                            if (pf.username.isNotEmpty()) " @" + pf.username else "",
+                        color = GoldBright, fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    SmallPill(text = "الكل", active = false) {
+                        personFilter = null; followLatest = true
+                    }
+                }
+            }
             // البث نفسه: أحداث المحادثات وردود إيرين داخل الإطار.
-            if (events.isEmpty()) {
+            if (visibleEvents.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -694,8 +706,18 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(events.size, key = { i -> events[i].id.ifEmpty { "i$i" } }) { i ->
-                            EventBubble(events[i], highlighted = searchOpen && i == highlightIndex)
+                        items(
+                            visibleEvents.size,
+                            key = { i -> visibleEvents[i].id.ifEmpty { "i$i" } },
+                            contentType = { i -> visibleEvents[i].kind },
+                        ) { i ->
+                            EventBubble(
+                                visibleEvents[i],
+                                onAvatarLongPress = { menuEvent = it },
+                                onReply = { ev ->
+                                    replyTarget = ev; mode = "direct"
+                                },
+                            )
                         }
                     }
                     if (!atBottom) {
@@ -706,14 +728,10 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                                 .background(Brush.verticalGradient(listOf(Crimson, Color(0xFF7A5A1E))))
                                 .border(1.dp, Gold, CircleShape)
                                 .clickable {
+                                    followLatest = true
                                     scope.launch {
                                         listState.scrollToItem(
-                                            LatestScroll.targetIndex(events.size),
-                                            LatestScroll.TARGET_OFFSET,
-                                        )
-                                        kotlinx.coroutines.delay(250)
-                                        listState.scrollToItem(
-                                            LatestScroll.targetIndex(events.size),
+                                            LatestScroll.targetIndex(visibleEvents.size),
                                             LatestScroll.TARGET_OFFSET,
                                         )
                                     }
@@ -746,13 +764,29 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 )
             }
 
+            replyTarget?.let { rt ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "ردّك بنفسك على " + rt.who +
+                            if (rt.username.isNotEmpty()) " @" + rt.username else "",
+                        color = GoldBright, fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    SmallPill(text = "إلغاء", active = false) {
+                        replyTarget = null; mode = null
+                    }
+                }
+            }
             // حقل الإرسال يظهر باختيار أحد الزرين فقط.
             if (mode != null) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { mode = null }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { mode = null; replyTarget = null },
+                        modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Filled.Close, contentDescription = "إغلاق", tint = Muted)
                     }
                     OutlinedTextField(
@@ -760,7 +794,11 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                         onValueChange = { draft = it },
                         placeholder = {
                             Text(
-                                if (mode == "order") "اكتب أمرك لإيرين…" else "اكتب الرد المباشر…",
+                                when {
+                                    replyTarget != null -> "اكتب ردك له بنفسك…"
+                                    mode == "order" -> "اكتب أمرك لإيرين…"
+                                    else -> "اكتب الرد المباشر…"
+                                },
                                 color = Muted,
                             )
                         },
@@ -798,6 +836,34 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
             }
         }
     }
+    menuEvent?.let { ev ->
+        androidx.compose.ui.window.Dialog(onDismissRequest = { menuEvent = null }) {
+            Column(
+                Modifier.clip(RoundedCornerShape(20.dp))
+                    .background(Panel)
+                    .border(1.dp, Gold.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
+                    .padding(18.dp),
+            ) {
+                Text(
+                    ev.who + if (ev.username.isNotEmpty()) " @" + ev.username else "",
+                    color = GoldBright, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(14.dp))
+                SmallPill(text = "عرض رسائله فقط", active = false) {
+                    personFilter = ev; searchOpen = false; searchQuery = ""
+                    followLatest = true; menuEvent = null
+                }
+                Spacer(Modifier.height(10.dp))
+                if (ev.chatId != null) {
+                    SmallPill(text = "رد عليه بنفسك", active = true) {
+                        replyTarget = ev; mode = "direct"; menuEvent = null
+                    }
+                } else {
+                    Text("هاي رسالة قديمة بلا معرف محادثة، الرد عليها غير متاح.",
+                        color = Muted, fontSize = 12.sp)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -821,8 +887,14 @@ private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
-    val isEren = event.kind in setOf("reply", "voice", "photo", "command_result", "sticker") ||
+private fun EventBubble(
+    event: MonitorEvent,
+    onAvatarLongPress: (MonitorEvent) -> Unit = {},
+    onReply: (MonitorEvent) -> Unit = {},
+) {
+    val isOwner = event.kind == "owner_reply"
+    val isEren = isOwner || event.kind in
+        setOf("reply", "voice", "photo", "command_result", "sticker") ||
         event.who == "إيرين"
     val isSystem = event.kind == "system" || event.kind == "status"
     if (isSystem) {
@@ -833,19 +905,13 @@ private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
         )
         return
     }
-    var visible by remember(event.id) { mutableStateOf(false) }
-    LaunchedEffect(event.id) { visible = true }
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(animationSpec = tween(350)),
-    ) {
-        Row(
+    Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = if (isEren) Arrangement.Start else Arrangement.End,
             verticalAlignment = Alignment.Top,
         ) {
             if (isEren) {
-                AvatarCircle(event, isEren = true)
+                AvatarCircle(event, isEren = !isOwner)
                 Spacer(Modifier.width(8.dp))
             }
             Column(
@@ -859,9 +925,8 @@ private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
                         )
                     )
                     .border(
-                        if (highlighted) 2.dp else 0.9.dp,
-                        if (highlighted) GoldBright
-                        else if (isEren) Gold.copy(alpha = 0.55f)
+                        0.9.dp,
+                        if (isEren) Gold.copy(alpha = 0.55f)
                         else Line.copy(alpha = 0.9f),
                         RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp),
                     )
@@ -892,6 +957,10 @@ private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
                     MediaSticker(event)
                 }
                 // البصمة والملصق والمتحرك بلا نص وصفي معها.
+                if (event.username.isNotEmpty() && !isEren) {
+                    Text("@" + event.username, color = Muted,
+                        fontSize = 11.sp)
+                }
                 if (event.text.isNotEmpty() && event.mediaType != "audio" &&
                     event.mediaType != "sticker" && event.mediaType != "animation" &&
                     !(event.media.isNotEmpty() && event.text.trimStart().startsWith("["))) {
@@ -901,23 +970,30 @@ private fun EventBubble(event: MonitorEvent, highlighted: Boolean = false) {
             }
             if (!isEren) {
                 Spacer(Modifier.width(8.dp))
-                AvatarCircle(event, isEren = false)
+                AvatarCircle(event, isEren = false,
+                    onLongPress = { onAvatarLongPress(event) })
             }
-        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AvatarCircle(event: MonitorEvent, isEren: Boolean) {
-    val bitmap = remember(event.avatar) {
-        if (event.avatar.isEmpty()) null else runCatching {
-            val bytes = android.util.Base64.decode(event.avatar, android.util.Base64.DEFAULT)
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?.asImageBitmap()
-        }.getOrNull()
+private fun AvatarCircle(
+    event: MonitorEvent, isEren: Boolean,
+    onLongPress: (() -> Unit)? = null,
+) {
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = BitmapCache.get(event.avatar), event.avatar) {
+        if (value == null && event.avatar.isNotEmpty()) {
+            value = withContext(Dispatchers.IO) { BitmapCache.decode(event.avatar) }
+        }
     }
     Box(
         Modifier.size(40.dp).clip(CircleShape)
+            .combinedClickable(
+                onClick = {},
+                onLongClick = { onLongPress?.invoke() },
+            )
             .background(Brush.verticalGradient(listOf(Panel2, Bg2)))
             .border(1.2.dp, Gold.copy(alpha = 0.8f), CircleShape),
         contentAlignment = Alignment.Center,
@@ -943,11 +1019,22 @@ private fun AvatarCircle(event: MonitorEvent, isEren: Boolean) {
     }
 }
 
-private fun formatTime(ts: Long): String? {
-    if (ts <= 0L) return null
-    // الخادم قد يرسل بالثواني أو بالملي ثانية؛ نميّز بالحجم.
-    val millis = if (ts < 1_000_000_000_000L) ts * 1000L else ts
-    return SimpleDateFormat("HH:mm", Locale.US).format(Date(millis))
+private fun formatTime(ts: Long): String? = MonitorTime.format(ts)
+
+/** ذاكرة صور محدودة وفك بالخلفية حتى لا يعلّق التمرير. */
+object BitmapCache {
+    private val cache = android.util.LruCache<Int, androidx.compose.ui.graphics.ImageBitmap>(48)
+    fun get(b64: String) = if (b64.isEmpty()) null else cache.get(b64.hashCode())
+    fun decode(b64: String): androidx.compose.ui.graphics.ImageBitmap? {
+        get(b64)?.let { return it }
+        val bmp = runCatching {
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?.asImageBitmap()
+        }.getOrNull()
+        if (bmp != null) cache.put(b64.hashCode(), bmp)
+        return bmp
+    }
 }
 
 private fun newClientId(): String {
@@ -959,15 +1046,15 @@ private fun newClientId(): String {
 @Composable
 private fun MediaImage(event: MonitorEvent) {
     var full by remember(event.id) { mutableStateOf(false) }
-    val bitmap = remember(event.media) {
-        runCatching {
-            val bytes = android.util.Base64.decode(event.media, android.util.Base64.DEFAULT)
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?.asImageBitmap()
-        }.getOrNull()
-    } ?: return
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = BitmapCache.get(event.media), event.media) {
+        if (value == null) value = withContext(Dispatchers.IO) {
+            BitmapCache.decode(event.media)
+        }
+    }
+    val bmp = bitmap ?: return
     Image(
-        bitmap = bitmap,
+        bitmap = bmp,
         contentDescription = "صورة من " + event.who,
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxWidth().height(210.dp)
@@ -978,7 +1065,7 @@ private fun MediaImage(event: MonitorEvent) {
     if (full) {
         androidx.compose.ui.window.Dialog(onDismissRequest = { full = false }) {
             Image(
-                bitmap = bitmap,
+                bitmap = bmp,
                 contentDescription = "صورة كاملة",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxWidth()
@@ -1005,6 +1092,8 @@ private fun MediaSticker(event: MonitorEvent) {
             }
         },
         update = { view ->
+            if (view.tag == event.id) return@AndroidView
+            view.tag = event.id
             runCatching {
                 if (android.os.Build.VERSION.SDK_INT >= 28) {
                     val source = android.graphics.ImageDecoder.createSource(

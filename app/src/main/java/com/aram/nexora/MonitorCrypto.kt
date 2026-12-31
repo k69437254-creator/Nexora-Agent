@@ -170,6 +170,10 @@ data class MonitorEvent(
     val mediaType: String = "",
     val media: String = "",
     val duration: Int = 0,
+    val username: String = "",
+    val chatId: Long? = null,
+    val messageId: Long? = null,
+    val chatTitle: String = "",
 )
 
 object MonitorProtocol {
@@ -214,17 +218,32 @@ object MonitorProtocol {
             mediaType = obj.optString("media_type"),
             media = obj.optString("media"),
             duration = obj.optInt("duration", 0),
+            username = obj.optString("username"),
+            chatId = if (obj.has("chat_id") && !obj.isNull("chat_id"))
+                obj.optLong("chat_id") else null,
+            messageId = if (obj.has("message_id") && !obj.isNull("message_id"))
+                obj.optLong("message_id") else null,
+            chatTitle = obj.optString("chat_title"),
         )
     }
 
     /** أمر صادر من الهاتف: وضع "order" لأوامر الوكيل، "direct" لرد مباشر. */
-    fun buildCommand(id: String, ts: Long, text: String, mode: String): String {
+    fun buildCommand(
+        id: String, ts: Long, text: String, mode: String,
+        target: MonitorEvent? = null,
+    ): String {
         require(mode == "order" || mode == "direct") { "mode must be order|direct" }
-        return JSONObject()
+        val obj = JSONObject()
             .put("id", id)
             .put("ts", ts)
             .put("text", text)
             .put("mode", mode)
-            .toString()
+        if (target?.chatId != null) {
+            obj.put("target_chat_id", target.chatId)
+            target.messageId?.let { obj.put("target_message_id", it) }
+            obj.put("target_name", target.who)
+            obj.put("target_username", target.username)
+        }
+        return obj.toString()
     }
 }

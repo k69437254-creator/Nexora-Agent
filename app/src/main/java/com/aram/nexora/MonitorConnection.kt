@@ -24,17 +24,56 @@ object KickGate {
     }
 }
 
-/** بحث رسائل المراقبة: مطابقة بالاسم والنص، تطبيع عربي خفيف. */
+/** بحث/فلترة رسائل المراقبة: شخص بالاسم أو اليوزر = رسائله فقط. */
 object MonitorSearch {
-    private fun norm(t: String): String = t.lowercase()
+    fun norm(t: String): String = t.lowercase().trim().removePrefix("@")
         .replace('إ','ا').replace('أ','ا').replace('آ','ا')
         .replace('ة','ه').replace('ى','ي').replace('ؤ','و').replace('ئ','ي')
+    fun isPerson(event: MonitorEvent): Boolean =
+        event.kind == "incoming"
+    fun personMatches(event: MonitorEvent, query: String): Boolean {
+        val q = norm(query)
+        return q.isNotEmpty() && isPerson(event) &&
+            (norm(event.who).contains(q) || norm(event.username).contains(q))
+    }
+    /** إن طابق البحث شخصاً تُعرض رسائله فقط، وإلا بحث نصي عام. */
+    fun visible(events: List<MonitorEvent>, query: String): List<MonitorEvent> {
+        val q = norm(query)
+        if (q.isEmpty()) return events
+        val person = events.filter { personMatches(it, q) }
+        if (person.isNotEmpty()) return person
+        return events.filter {
+            norm(it.who).contains(q) || norm(it.username).contains(q) ||
+                norm(it.text).contains(q)
+        }
+    }
+    fun personOnly(events: List<MonitorEvent>, person: MonitorEvent): List<MonitorEvent> =
+        events.filter {
+            isPerson(it) && ((person.username.isNotEmpty() &&
+                norm(it.username) == norm(person.username)) ||
+                (person.username.isEmpty() && norm(it.who) == norm(person.who)))
+        }
     fun matches(events: List<MonitorEvent>, query: String): List<Int> {
-        val q = norm(query.trim())
+        val q = norm(query)
         if (q.isEmpty()) return emptyList()
         return events.indices.filter {
-            norm(events[it].who).contains(q) || norm(events[it].text).contains(q)
+            norm(events[it].who).contains(q) ||
+                norm(events[it].username).contains(q) ||
+                norm(events[it].text).contains(q)
         }
+    }
+}
+
+/** وقت عربي بنظام 12 ساعة بأرقام عربية وصباحاً/مساءً. */
+object MonitorTime {
+    fun format(ts: Long, timeZone: java.util.TimeZone =
+        java.util.TimeZone.getDefault()): String? {
+        if (ts <= 0L) return null
+        val millis = if (ts < 1_000_000_000_000L) ts * 1000L else ts
+        val fmt = java.text.SimpleDateFormat(
+            "h:mm a", java.util.Locale.forLanguageTag("ar-IQ-u-nu-arab"))
+        fmt.timeZone = timeZone
+        return fmt.format(java.util.Date(millis))
     }
 }
 
@@ -50,14 +89,16 @@ class EventStore {
     @Synchronized fun add(event: MonitorEvent): Boolean {
         if (event.id.isNotEmpty() && byId.containsKey(event.id)) {
             val old = byId[event.id]!!
-            if ((old.avatar.isEmpty() && event.avatar.isNotEmpty()) ||
-                (old.media.isEmpty() && event.media.isNotEmpty())) {
-                byId[event.id] = event.copy(
-                    avatar = event.avatar.ifEmpty { old.avatar },
-                    media = event.media.ifEmpty { old.media },
-                    mediaType = event.mediaType.ifEmpty { old.mediaType },
-                )
-            }
+            val merged = event.copy(
+                avatar = event.avatar.ifEmpty { old.avatar },
+                media = event.media.ifEmpty { old.media },
+                mediaType = event.mediaType.ifEmpty { old.mediaType },
+                username = event.username.ifEmpty { old.username },
+                chatId = event.chatId ?: old.chatId,
+                messageId = event.messageId ?: old.messageId,
+                chatTitle = event.chatTitle.ifEmpty { old.chatTitle },
+            )
+            if (merged != old) { byId[event.id] = merged; return true }
             return false
         }
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
@@ -184,7 +225,7 @@ object MonitorConnection {
                     when (val incoming = MonitorProtocol.parseIncoming(json)) {
                         is MonitorProtocol.Incoming.Snapshot -> {
                             val fresh = store.addSnapshot(incoming.events)
-                            emit(fresh, true)
+                            if (fresh.isNotEmpty()) emit(fresh, true)
                         }
                         is MonitorProtocol.Incoming.Single -> {
                             if (store.add(incoming.event)) emit(listOf(incoming.event), false)
@@ -240,7 +281,9 @@ object MonitorConnection {
     }
 
     /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */
-    fun publishCommand(text: String, mode: String, onResult: (Boolean) -> Unit) {
+    fun publishCommand(text: String, mode: String,
+                       target: MonitorEvent? = null,
+                       onResult: (Boolean) -> Unit) {
         val pairingCode = code ?: return onResult(false)
         val targets = synchronized(this) {
             clients.entries.filter { it.key in connectedHosts }.map { it.value }
@@ -248,7 +291,8 @@ object MonitorConnection {
         if (targets.isEmpty()) return onResult(false)
         val id = "cmd-" + System.currentTimeMillis() + "-" +
             SecureRandom().nextInt(1_000_000)
-        val json = MonitorProtocol.buildCommand(id, System.currentTimeMillis(), text, mode)
+        val json = MonitorProtocol.buildCommand(
+            id, System.currentTimeMillis(), text, mode, target)
         val wire = MonitorCrypto.seal(MonitorCrypto.deriveKey(pairingCode), json)
             .toByteArray(Charsets.UTF_8)
         val topic = MonitorCrypto.cmdTopic(pairingCode)

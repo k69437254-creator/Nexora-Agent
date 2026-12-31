@@ -59,3 +59,36 @@ class MonitorConnectionTest {
         assertEquals(emptyList<Int>(), MonitorSearch.matches(events, "برشلونة"))
     }
 }
+
+class MonitorPersonAndTimeTest {
+    private val events = listOf(
+        MonitorEvent("1", 1, "incoming", "Laith", "هلا", username = "laith",
+            chatId = 777, messageId = 42),
+        MonitorEvent("2", 2, "reply", "إيرين", "هلا", chatId = 777),
+        MonitorEvent("3", 3, "incoming", "H", "سلام", username = "h_user",
+            chatId = 888, messageId = 9),
+        MonitorEvent("4", 4, "incoming", "Laith", "وينك", username = "laith",
+            chatId = 777, messageId = 43),
+    )
+    @Test fun `بحث يوزر شخص يعرض رسائله فقط`() {
+        assertEquals(listOf("1", "4"),
+            MonitorSearch.visible(events, "@laith").map { it.id })
+        assertEquals(listOf("1", "4"),
+            MonitorSearch.personOnly(events, events[0]).map { it.id })
+    }
+    @Test fun `وقت عربي نظام اثنتي عشرة ساعة`() {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Baghdad")
+        // 2027-01-01 00:14 Baghdad = 2026-12-31 21:14 UTC
+        val out = MonitorTime.format(1798751640000L, tz)!!
+        org.junit.Assert.assertTrue(out, out.contains("١٢:١٤"))
+        org.junit.Assert.assertFalse(out, out.contains("00:"))
+    }
+    @Test fun `أمر رد مباشر يحمل هدف الشخص`() {
+        val json = MonitorProtocol.buildCommand(
+            "c1", 1, "ردي", "direct", events[0])
+        val obj = org.json.JSONObject(json)
+        assertEquals(777L, obj.getLong("target_chat_id"))
+        assertEquals(42L, obj.getLong("target_message_id"))
+        assertEquals("laith", obj.getString("target_username"))
+    }
+}
