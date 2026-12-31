@@ -128,4 +128,26 @@ class ChatTabsTest {
         org.junit.Assert.assertTrue(json.contains("-1002"))
         org.junit.Assert.assertTrue(json.contains("channel"))
     }
+
+    @org.junit.Test fun chatRowAvatarFromRegistryAndEvents() {
+        val chats = listOf(MonitorChat(777, "private", "Fatima",
+            "angelfof", true, 5, "هلا", avatar = "QUJD"))
+        val merged = ChatTabs.chatsFor("private", chats, emptyList())
+        org.junit.Assert.assertEquals("QUJD", merged[0].avatar)
+        val fromEvent = ChatTabs.chatsFor("private", emptyList(), listOf(
+            ev("9", "incoming", "Fatima", 777, type = "private")
+                .copy(avatar = "REVG")))
+        org.junit.Assert.assertEquals("REVG", fromEvent[0].avatar)
+    }
+
+    @org.junit.Test fun storeCapsEventsAndOldMedia() {
+        val store = EventStore()
+        for (i in 1..1500) store.add(MonitorEvent(
+            "e$i", i.toLong(), "incoming", "شخص", "نص",
+            mediaType = "image", media = "QUJD", chatId = 777))
+        val all = store.all()
+        org.junit.Assert.assertEquals(1200, all.size)
+        org.junit.Assert.assertEquals(24, all.count { it.media.isNotEmpty() })
+        org.junit.Assert.assertTrue(all.all { it.ts > 0 })
+    }
 }

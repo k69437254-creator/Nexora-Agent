@@ -491,10 +491,13 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         val sc = selectedChat
         val base = if (sc != null) ChatTabs.eventsFor(sc, events) else events
         val pf = personFilter
-        if (pf != null) MonitorSearch.personOnly(base, pf)
+        val filtered = if (pf != null) MonitorSearch.personOnly(base, pf)
         else if (searchOpen && sc != null)
             MonitorSearch.visible(base, searchQuery)
         else base
+        // مفتاح مكرر بقائمة Compose ينهار التطبيق فوراً؛
+        // dedupe صارم بالمعرّف قبل العرض مهما وصل من الخادم.
+        filtered.distinctBy { it.id.ifEmpty { it.ts.toString() + it.who } }
     }
     val atBottom by remember {
         derivedStateOf { !listState.canScrollForward }
@@ -524,7 +527,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
         onDispose { MonitorConnection.removeListener(listener) }
     }
 
-    LaunchedEffect(visibleEvents.size, personFilter, searchQuery) {
+    LaunchedEffect(visibleEvents.lastOrNull()?.id, personFilter) {
         if (visibleEvents.isNotEmpty() && followLatest)
             listState.scrollToItem(
                 LatestScroll.targetIndex(visibleEvents.size),
@@ -986,15 +989,31 @@ private fun ChatRow(chat: MonitorChat, onClick: () -> Unit) {
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val chatBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+            initialValue = BitmapCache.get(chat.avatar), chat.avatar) {
+            if (value == null && chat.avatar.isNotEmpty()) {
+                value = withContext(Dispatchers.IO) {
+                    BitmapCache.decode(chat.avatar, maxDim = 160)
+                }
+            }
+        }
         Box(
             Modifier.size(44.dp).clip(CircleShape)
                 .background(Brush.verticalGradient(listOf(Panel2, Bg2)))
                 .border(1.2.dp, Gold.copy(alpha = 0.8f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Text(chat.title.trim().firstOrNull()?.toString() ?: "؟",
-                color = GoldBright, fontSize = 18.sp,
-                fontWeight = FontWeight.Black)
+            if (chatBitmap != null) {
+                Image(
+                    bitmap = chatBitmap!!, contentDescription = chat.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(chat.title.trim().firstOrNull()?.toString() ?: "؟",
+                    color = GoldBright, fontSize = 18.sp,
+                    fontWeight = FontWeight.Black)
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -1132,7 +1151,7 @@ private fun AvatarCircle(
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
         initialValue = BitmapCache.get(event.avatar), event.avatar) {
         if (value == null && event.avatar.isNotEmpty()) {
-            value = withContext(Dispatchers.IO) { BitmapCache.decode(event.avatar) }
+            value = withContext(Dispatchers.IO) { BitmapCache.decode(event.avatar, maxDim = 160) }
         }
     }
     Box(
@@ -1170,14 +1189,26 @@ private fun formatTime(ts: Long): String? = MonitorTime.format(ts)
 
 /** ذاكرة صور محدودة وفك بالخلفية حتى لا يعلّق التمرير. */
 object BitmapCache {
-    private val cache = android.util.LruCache<Int, androidx.compose.ui.graphics.ImageBitmap>(48)
+    private val cache = android.util.LruCache<Int, androidx.compose.ui.graphics.ImageBitmap>(64)
     fun get(b64: String) = if (b64.isEmpty()) null else cache.get(b64.hashCode())
-    fun decode(b64: String): androidx.compose.ui.graphics.ImageBitmap? {
+    /** فك مصغّر بحد أبعاد: صورة كاملة الحجم بكل فقاعة كانت
+     *  تملأ ذاكرة العملية وتنهار على هاتف آرام. */
+    fun decode(b64: String, maxDim: Int = 1024):
+            androidx.compose.ui.graphics.ImageBitmap? {
         get(b64)?.let { return it }
         val bmp = runCatching {
             val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?.asImageBitmap()
+            val bounds = android.graphics.BitmapFactory.Options()
+                .apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= maxDim ||
+                bounds.outHeight / (sample * 2) >= maxDim) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options()
+                .apply { inSampleSize = sample }
+            android.graphics.BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size, opts)?.asImageBitmap()
         }.getOrNull()
         if (bmp != null) cache.put(b64.hashCode(), bmp)
         return bmp
@@ -1226,11 +1257,14 @@ private fun MediaImage(event: MonitorEvent) {
 /** ملصق/متحرك بصورته الحقيقية، والمتحرك يشتغل فعلاً. */
 @Composable
 private fun MediaSticker(event: MonitorEvent) {
-    val bytes = remember(event.media) {
-        runCatching {
-            android.util.Base64.decode(event.media, android.util.Base64.DEFAULT)
-        }.getOrNull()
-    } ?: return
+    val bytes by produceState<ByteArray?>(initialValue = null, event.media) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                android.util.Base64.decode(event.media, android.util.Base64.DEFAULT)
+            }.getOrNull()
+        }
+    }
+    val stickerBytes = bytes ?: return
     androidx.compose.ui.viewinterop.AndroidView(
         factory = { ctx ->
             android.widget.ImageView(ctx).apply {
@@ -1244,7 +1278,7 @@ private fun MediaSticker(event: MonitorEvent) {
             runCatching {
                 if (android.os.Build.VERSION.SDK_INT >= 28) {
                     val source = android.graphics.ImageDecoder.createSource(
-                        java.nio.ByteBuffer.wrap(bytes))
+                        java.nio.ByteBuffer.wrap(stickerBytes))
                     val drawable = android.graphics.ImageDecoder.decodeDrawable(source)
                     view.setImageDrawable(drawable)
                     (drawable as? android.graphics.drawable.AnimatedImageDrawable)
@@ -1254,7 +1288,7 @@ private fun MediaSticker(event: MonitorEvent) {
                 } else {
                     view.setImageBitmap(
                         android.graphics.BitmapFactory.decodeByteArray(
-                            bytes, 0, bytes.size))
+                            stickerBytes, 0, stickerBytes.size))
                 }
             }
         },

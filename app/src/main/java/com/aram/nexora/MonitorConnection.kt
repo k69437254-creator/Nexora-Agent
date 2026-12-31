@@ -99,6 +99,7 @@ object ChatTabs {
                 lastTs = maxOf(old?.lastTs ?: 0L, e.ts),
                 lastText = if (e.ts >= (old?.lastTs ?: 0L)) e.text
                     else old?.lastText ?: "",
+                avatar = old?.avatar?.ifEmpty { e.avatar } ?: e.avatar,
             )
         }
         return byId.values.sortedByDescending { it.lastTs }
@@ -110,14 +111,19 @@ object ChatTabs {
 
 /** وقت عربي بنظام 12 ساعة بأرقام عربية وصباحاً/مساءً. */
 object MonitorTime {
+    // منسّق واحد معاد استعماله: بناؤه لكل فقاعة بكل إعادة رسم
+    // كان يعلّق التمرير. SimpleDateFormat غير آمن للخيوط،
+    // فالمزامنة على الكائن نفسه.
+    private val fmt = java.text.SimpleDateFormat(
+        "h:mm a", java.util.Locale.forLanguageTag("ar-IQ-u-nu-arab"))
     fun format(ts: Long, timeZone: java.util.TimeZone =
         java.util.TimeZone.getDefault()): String? {
         if (ts <= 0L) return null
         val millis = if (ts < 1_000_000_000_000L) ts * 1000L else ts
-        val fmt = java.text.SimpleDateFormat(
-            "h:mm a", java.util.Locale.forLanguageTag("ar-IQ-u-nu-arab"))
-        fmt.timeZone = timeZone
-        return fmt.format(java.util.Date(millis))
+        return synchronized(fmt) {
+            fmt.timeZone = timeZone
+            fmt.format(java.util.Date(millis))
+        }
     }
 }
 
@@ -130,6 +136,7 @@ object NotificationGate {
 /** مخزن أحداث بدedupe ودمج snapshot دون فقدان أحداث حية أحدث. */
 class EventStore {
     private val byId = LinkedHashMap<String, MonitorEvent>()
+    private var cachedAll: List<MonitorEvent>? = null
     @Synchronized fun add(event: MonitorEvent): Boolean {
         if (event.id.isNotEmpty() && byId.containsKey(event.id)) {
             val old = byId[event.id]!!
@@ -143,24 +150,41 @@ class EventStore {
                 chatTitle = event.chatTitle.ifEmpty { old.chatTitle },
                 chatType = event.chatType.ifEmpty { old.chatType },
             )
-            if (merged != old) { byId[event.id] = merged; return true }
+            if (merged != old) {
+                byId[event.id] = merged; cachedAll = null; return true
+            }
             return false
         }
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
-        while (byId.size > 4000) byId.remove(byId.keys.first())
+        // سقف أخف: 4000 حدث بوسائط base64 كان يخنق ذاكرة
+        // الهاتف وينهار التطبيق. الأرشيف الكامل عند الخادم.
+        while (byId.size > 1200) byId.remove(byId.keys.first())
+        cachedAll = null
         return true
     }
     @Synchronized fun addSnapshot(events: List<MonitorEvent>): List<MonitorEvent> =
         events.filter { add(it) }
     @Synchronized fun all(): List<MonitorEvent> {
+        cachedAll?.let { return it }
         // صورة المرسل الواحد تظهر على كل رسائله، لا آخرها فقط:
         // أحدث صورة معروفة لكل اسم تُطبَّق على أحداثه بلا صورة.
         val avatars = HashMap<String, String>()
         byId.values.forEach { if (it.avatar.isNotEmpty()) avatars[it.who] = it.avatar }
-        return byId.values.sortedBy { it.ts }.map {
-            if (it.avatar.isEmpty() && avatars.containsKey(it.who))
-                it.copy(avatar = avatars[it.who]!!) else it
+        val sorted = byId.values.sortedBy { it.ts }
+        // الوسائط الثقيلة لآخر 24 حدثاً فقط بالذاكرة، والباقي
+        // نصه ووقته وصورته بلا base64 يخنق العملية.
+        val mediaIds = sorted.filter { it.media.isNotEmpty() }
+            .takeLast(24).map { it.id }.toHashSet()
+        val result = sorted.map {
+            var e = it
+            if (e.avatar.isEmpty() && avatars.containsKey(e.who))
+                e = e.copy(avatar = avatars[e.who]!!)
+            if (e.media.isNotEmpty() && e.id !in mediaIds)
+                e = e.copy(media = "")
+            e
         }
+        cachedAll = result
+        return result
     }
     @Synchronized fun ids(): Set<String> = byId.keys.toSet()
 }

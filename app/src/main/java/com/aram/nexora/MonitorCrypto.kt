@@ -186,6 +186,7 @@ data class MonitorChat(
     val canPost: Boolean = true,
     val lastTs: Long = 0L,
     val lastText: String = "",
+    val avatar: String = "",
 )
 
 object MonitorProtocol {
@@ -226,6 +227,7 @@ object MonitorProtocol {
                     canPost = c.optBoolean("can_post", true),
                     lastTs = c.optLong("last_ts", 0L),
                     lastText = c.optString("last_text"),
+                    avatar = c.optString("avatar"),
                 ))
             }
             return Incoming.Snapshot(events, chats)
