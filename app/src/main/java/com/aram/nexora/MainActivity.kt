@@ -531,6 +531,13 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 LatestScroll.TARGET_OFFSET)
     }
     LaunchedEffect(atBottom) { if (atBottom) followLatest = true }
+    // فتح محادثة يجلب أرشيفها الكامل من الخادم، فلا تظهر فارغة
+    // لمجرد أن رسائلها خرجت من آخر أحداث البث الحي.
+    LaunchedEffect(selectedChat?.chatId, connected) {
+        val sc = selectedChat
+        if (sc != null && connected)
+            MonitorConnection.requestArchive(sc.chatId)
+    }
     // طلب استثناء البطارية مرة واحدة صامتاً (بلا عبارة بالواجهة).
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("eren_monitor", android.content.Context.MODE_PRIVATE)
@@ -789,7 +796,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "أول ما تجري محادثة أو يرد إيرين، تظهر هنا مباشرة.",
+                            "أرشيف هاي المحادثة يُجلب من الخادم ويظهر هنا.",
                             color = Muted.copy(alpha = 0.75f), fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                         )

@@ -144,6 +144,21 @@ class MonitorCryptoTest {
     }
 
     @Test
+    fun parseArchiveAndBuildRequest() {
+        val incoming = MonitorProtocol.parseIncoming(
+            """{"kind":"archive","chat_id":111,"events":[""" +
+                """{"id":"hist-111-00000","ts":0,"kind":"incoming","who":"نور","text":"سلام","chat_id":111,"chat_type":"private"}]}"""
+        )
+        assertTrue(incoming is MonitorProtocol.Incoming.Snapshot)
+        val events = (incoming as MonitorProtocol.Incoming.Snapshot).events
+        assertEquals(1, events.size)
+        assertEquals(111L, events[0].chatId)
+        val req = JSONObject(MonitorProtocol.buildArchiveRequest(111L))
+        assertEquals("archive_request", req.getString("kind"))
+        assertEquals(111L, req.getLong("chat_id"))
+    }
+
+    @Test
     fun parseInvalidInputs() {
         assertEquals(
             MonitorProtocol.Incoming.Invalid,

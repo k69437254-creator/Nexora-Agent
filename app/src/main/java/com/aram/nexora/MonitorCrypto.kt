@@ -204,7 +204,9 @@ object MonitorProtocol {
         } catch (e: Exception) {
             return Incoming.Invalid
         }
-        if (obj.optString("kind") == "snapshot") {
+        // أرشيف محادثة يُطلب عند فتحها: نفس شكل اللقطة،
+        // أحداثها تُدمج بالمخزن فتظهر المحادثة كاملة لا فارغة.
+        if (obj.optString("kind") in setOf("snapshot", "archive")) {
             val arr: JSONArray = obj.optJSONArray("events") ?: return Incoming.Invalid
             val events = ArrayList<MonitorEvent>(arr.length())
             for (i in 0 until arr.length()) {
@@ -255,6 +257,11 @@ object MonitorProtocol {
             chatType = obj.optString("chat_type"),
         )
     }
+
+    /** طلب أرشيف محادثة واحدة من الخادم عند فتحها بالتطبيق. */
+    fun buildArchiveRequest(chatId: Long): String =
+        JSONObject().put("kind", "archive_request")
+            .put("chat_id", chatId).toString()
 
     /** أمر صادر من الهاتف: وضع "order" لأوامر الوكيل، "direct" لرد مباشر. */
     fun buildCommand(

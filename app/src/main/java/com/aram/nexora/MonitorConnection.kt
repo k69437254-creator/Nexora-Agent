@@ -147,7 +147,7 @@ class EventStore {
             return false
         }
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
-        while (byId.size > 500) byId.remove(byId.keys.first())
+        while (byId.size > 4000) byId.remove(byId.keys.first())
         return true
     }
     @Synchronized fun addSnapshot(events: List<MonitorEvent>): List<MonitorEvent> =
@@ -333,6 +333,22 @@ object MonitorConnection {
     }
     private fun emitState() {
         listeners.forEach { runCatching { it.onState(connected, status) } }
+    }
+
+    /** طلب أرشيف محادثة من الخادم؛ الرد يصل أحداثاً تُدمج. */
+    fun requestArchive(chatId: Long) {
+        val pairingCode = code ?: return
+        val targets = synchronized(this) {
+            clients.entries.filter { it.key in connectedHosts }
+                .map { it.value }
+        }
+        if (targets.isEmpty()) return
+        val wire = MonitorCrypto.seal(
+            MonitorCrypto.deriveKey(pairingCode),
+            MonitorProtocol.buildArchiveRequest(chatId))
+            .toByteArray(Charsets.UTF_8)
+        val topic = MonitorCrypto.cmdTopic(pairingCode)
+        targets.forEach { it.publish(topic, wire) { } }
     }
 
     /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */
