@@ -191,9 +191,9 @@ class EventStore {
         // حتى لا يطرد أرشيف محادثة فُتحت تواً رسائل غيرها الحديثة
         // ولا العكس.
         while (byId.size > MAX_EVENTS) {
-            val oldest = byId.values.minByOrNull { it.ts } ?: break
-            byId.remove(oldest.id.ifEmpty {
-                byId.entries.firstOrNull { it.value === oldest }?.key })
+            val oldestKey = byId.entries
+                .minByOrNull { it.value.ts }?.key ?: break
+            byId.remove(oldestKey)
         }
         cachedAll = null
         return true
