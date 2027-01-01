@@ -146,8 +146,29 @@ class ChatTabsTest {
             "e$i", i.toLong(), "incoming", "شخص", "نص",
             mediaType = "image", media = "QUJD", chatId = 777))
         val all = store.all()
-        org.junit.Assert.assertEquals(1200, all.size)
-        org.junit.Assert.assertEquals(24, all.count { it.media.isNotEmpty() })
+        org.junit.Assert.assertEquals(800, all.size)
+        org.junit.Assert.assertEquals(12, all.count { it.media.isNotEmpty() })
         org.junit.Assert.assertTrue(all.all { it.ts > 0 })
+    }
+}
+
+class MonitorSearchUnionTest {
+    private val events = listOf(
+        MonitorEvent("1", 1, "incoming", "Laith", "برشلونة تفوز",
+            username = "laith", chatId = 777),
+        MonitorEvent("2", 2, "reply", "إيرين", "برشلونة قوية", chatId = 777),
+        MonitorEvent("3", 3, "incoming", "H", "سلام", username = "h_user",
+            chatId = 888),
+    )
+    @org.junit.Test fun searchIncludesPersonAndMessageText() {
+        // اسم الشخص ورسائله ونص الرسائل معاً، لا واحد يخفي الثاني.
+        org.junit.Assert.assertEquals(listOf("1"),
+            MonitorSearch.visible(events, "laith").map { it.id })
+        org.junit.Assert.assertEquals(listOf("1", "2"),
+            MonitorSearch.visible(events, "برشلونه").map { it.id })
+        org.junit.Assert.assertEquals(setOf(777L),
+            MonitorSearch.chatIdsMatching(events, "برشلونه"))
+        org.junit.Assert.assertEquals(setOf(888L),
+            MonitorSearch.chatIdsMatching(events, "h_user"))
     }
 }

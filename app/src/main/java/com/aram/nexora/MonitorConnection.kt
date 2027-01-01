@@ -36,16 +36,29 @@ object MonitorSearch {
         return q.isNotEmpty() && isPerson(event) &&
             (norm(event.who).contains(q) || norm(event.username).contains(q))
     }
-    /** إن طابق البحث شخصاً تُعرض رسائله فقط، وإلا بحث نصي عام. */
+    /** بحث موحّد (آرام 2027-01-01): اسم/يوزر الشخص ورسائله
+     *  ونص أي رسالة معاً، لا واحد يخفي الثاني. */
     fun visible(events: List<MonitorEvent>, query: String): List<MonitorEvent> {
         val q = norm(query)
         if (q.isEmpty()) return events
-        val person = events.filter { personMatches(it, q) }
-        if (person.isNotEmpty()) return person
         return events.filter {
-            norm(it.who).contains(q) || norm(it.username).contains(q) ||
-                norm(it.text).contains(q)
+            personMatches(it, q) || norm(it.who).contains(q) ||
+                norm(it.username).contains(q) || norm(it.text).contains(q)
         }
+    }
+    /** محادثات تطابق البحث بعنوانها أو يوزرها أو أي رسالة فيها. */
+    fun chatIdsMatching(events: List<MonitorEvent>,
+                        query: String): Set<Long> {
+        val q = norm(query)
+        if (q.isEmpty()) return emptySet()
+        val out = HashSet<Long>()
+        for (e in events) {
+            val cid = e.chatId ?: continue
+            if (norm(e.who).contains(q) || norm(e.username).contains(q) ||
+                norm(e.text).contains(q) || norm(e.chatTitle).contains(q))
+                out.add(cid)
+        }
+        return out
     }
     fun personOnly(events: List<MonitorEvent>, person: MonitorEvent): List<MonitorEvent> =
         events.filter {
@@ -158,7 +171,7 @@ class EventStore {
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
         // سقف أخف: 4000 حدث بوسائط base64 كان يخنق ذاكرة
         // الهاتف وينهار التطبيق. الأرشيف الكامل عند الخادم.
-        while (byId.size > 1200) byId.remove(byId.keys.first())
+        while (byId.size > 800) byId.remove(byId.keys.first())
         cachedAll = null
         return true
     }
@@ -174,7 +187,7 @@ class EventStore {
         // الوسائط الثقيلة لآخر 24 حدثاً فقط بالذاكرة، والباقي
         // نصه ووقته وصورته بلا base64 يخنق العملية.
         val mediaIds = sorted.filter { it.media.isNotEmpty() }
-            .takeLast(24).map { it.id }.toHashSet()
+            .takeLast(12).map { it.id }.toHashSet()
         val result = sorted.map {
             var e = it
             if (e.avatar.isEmpty() && avatars.containsKey(e.who))
@@ -217,6 +230,8 @@ object MonitorConnection {
     /** آخر حزمة وصلت فعلاً من أي وسيط — مراقب الخدمة يكشف الميت. */
     @Volatile var lastPacketAt: Long = 0L
         private set
+    private val hostLastPacket = HashMap<String, Long>()
+    @Volatile private var lastEmittedState: Pair<Boolean, String>? = null
     @Volatile private var kickGeneration = 0
     @Volatile private var lastProgressAt: Long = System.currentTimeMillis()
     @Volatile private var lastKickAt: Long = 0L
@@ -255,8 +270,15 @@ object MonitorConnection {
         lastKickAt = now
         lastProgressAt = now
         kickGeneration++
-        val current = synchronized(this) { clients.values.toList() }
-        current.forEach { runCatching { it.disconnect() } }
+        // اركل الميت/المنقطع وحده: قتل الوسيط السليم معه كان
+        // يحوّل انقطاعاً جزئياً إلى «غير متصل» كامل كل مرة.
+        val targets = synchronized(this) {
+            clients.entries.filter { (host, _) ->
+                host !in connectedHosts ||
+                    now - (hostLastPacket[host] ?: 0L) > 45_000L
+            }.map { it.value }
+        }
+        targets.forEach { runCatching { it.disconnect() } }
     }
 
     /** هل الاتصال ميت صامتاً؟ متصل ظاهرياً بلا حزمة منذ مدة. */
@@ -291,6 +313,13 @@ object MonitorConnection {
             synchronized(this) { clients[host] = client }
             val done = java.util.concurrent.CountDownLatch(1)
             client.listener = object : MqttClient.Listener {
+                override fun onPacket() {
+                    val now = System.currentTimeMillis()
+                    lastPacketAt = now
+                    synchronized(this@MonitorConnection) {
+                        hostLastPacket[host] = now
+                    }
+                }
                 override fun onMessage(topic: String, payload: ByteArray) {
                     lastPacketAt = System.currentTimeMillis()
                     if (topic != eventsTopic) return
@@ -317,19 +346,25 @@ object MonitorConnection {
                 }
             }
             try {
-                client.connectAndSubscribe(eventsTopic, timeoutMs = 15_000)
+                client.connectAndSubscribe(eventsTopic, timeoutMs = 20_000)
                 backoffMs = 500L
                 lastProgressAt = System.currentTimeMillis()
                 lastPacketAt = System.currentTimeMillis()
-                synchronized(this) {
+                val firstBroker = synchronized(this) {
+                    val wasEmpty = connectedHosts.isEmpty()
                     connectedHosts.add(host); connected = true
+                    hostLastPacket[host] = lastPacketAt
                     status = "متصل — البث حي"
+                    wasEmpty
                 }
                 emitState()
-                // snapshot فوري عند الفتح/إعادة الوصل، لا انتظار نبض.
-                val wire = MonitorCrypto.seal(key, """{"kind":"snapshot_request"}""")
-                client.publish(MonitorCrypto.cmdTopic(pairingCode),
-                    wire.toByteArray(Charsets.UTF_8)) { }
+                // snapshot فوري من أول وسيط يتصل وحده: طلبان من
+                // الوسيطين كانا لقطتين ثقيلتين على شبكة 3G.
+                if (firstBroker) {
+                    val wire = MonitorCrypto.seal(key, """{"kind":"snapshot_request"}""")
+                    client.publish(MonitorCrypto.cmdTopic(pairingCode),
+                        wire.toByteArray(Charsets.UTF_8)) { }
+                }
                 done.await()
             } catch (e: Exception) {
                 if (code != pairingCode) break
@@ -346,8 +381,10 @@ object MonitorConnection {
             if (code != pairingCode) break
             // ركلة أثناء المحاولة = إعادة فورية بلا انتظار تراجع.
             if (kickGeneration != generationAtStart) { backoffMs = 500L; continue }
-            Thread.sleep(backoffMs)
-            backoffMs = minOf(backoffMs * 2, 8_000L)
+            Thread.sleep(backoffMs +
+                java.util.concurrent.ThreadLocalRandom.current()
+                    .nextLong(0, 400))
+            backoffMs = minOf(backoffMs * 2, 6_000L)
         }
     }
 
@@ -356,23 +393,25 @@ object MonitorConnection {
         listeners.forEach { runCatching { it.onEvents(all, fresh, fromSnapshot) } }
     }
     private fun emitState() {
+        val state = connected to status
+        if (state == lastEmittedState) return
+        lastEmittedState = state
         listeners.forEach { runCatching { it.onState(connected, status) } }
+    }
+    /** وسيط متصل واحد يكفي للنشر؛ الثاني احتياط استقبال فقط. */
+    private fun publishTarget(): MqttClient? = synchronized(this) {
+        clients.entries.firstOrNull { it.key in connectedHosts }?.value
     }
 
     /** طلب أرشيف محادثة من الخادم؛ الرد يصل أحداثاً تُدمج. */
     fun requestArchive(chatId: Long) {
         val pairingCode = code ?: return
-        val targets = synchronized(this) {
-            clients.entries.filter { it.key in connectedHosts }
-                .map { it.value }
-        }
-        if (targets.isEmpty()) return
+        val target = publishTarget() ?: return
         val wire = MonitorCrypto.seal(
             MonitorCrypto.deriveKey(pairingCode),
             MonitorProtocol.buildArchiveRequest(chatId))
             .toByteArray(Charsets.UTF_8)
-        val topic = MonitorCrypto.cmdTopic(pairingCode)
-        targets.forEach { it.publish(topic, wire) { } }
+        target.publish(MonitorCrypto.cmdTopic(pairingCode), wire) { }
     }
 
     /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */
@@ -381,10 +420,7 @@ object MonitorConnection {
                        targetChat: MonitorChat? = null,
                        onResult: (Boolean) -> Unit) {
         val pairingCode = code ?: return onResult(false)
-        val targets = synchronized(this) {
-            clients.entries.filter { it.key in connectedHosts }.map { it.value }
-        }
-        if (targets.isEmpty()) return onResult(false)
+        val target = publishTarget() ?: return onResult(false)
         val id = "cmd-" + System.currentTimeMillis() + "-" +
             SecureRandom().nextInt(1_000_000)
         val json = MonitorProtocol.buildCommand(
@@ -393,10 +429,10 @@ object MonitorConnection {
             .toByteArray(Charsets.UTF_8)
         val topic = MonitorCrypto.cmdTopic(pairingCode)
         val answered = java.util.concurrent.atomic.AtomicBoolean(false)
-        targets.forEach { client ->
-            client.publish(topic, wire) { ok ->
-                if (ok && answered.compareAndSet(false, true)) onResult(true)
-            }
+        target.publish(topic, wire) { ok ->
+            if (ok && answered.compareAndSet(false, true)) onResult(true)
+            else if (!ok && answered.compareAndSet(false, true))
+                onResult(false)
         }
         thread(isDaemon = true) {
             Thread.sleep(10_000)

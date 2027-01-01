@@ -482,9 +482,13 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     val tabChats = remember(tab, chats, events, searchQuery, searchOpen) {
         val all = ChatTabs.chatsFor(tab, chats, events)
         if (searchOpen && searchQuery.isNotBlank()) {
+            // البحث يشمل اسم/يوزر المحادثة وأي رسالة داخلها.
             val q = MonitorSearch.norm(searchQuery)
+            val byMessage = MonitorSearch.chatIdsMatching(events, searchQuery)
             all.filter { MonitorSearch.norm(it.title).contains(q) ||
-                MonitorSearch.norm(it.username).contains(q) }
+                MonitorSearch.norm(it.username).contains(q) ||
+                MonitorSearch.norm(it.lastText).contains(q) ||
+                it.chatId in byMessage }
         } else all
     }
     val visibleEvents = remember(events, searchQuery, personFilter, selectedChat) {
@@ -669,8 +673,11 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
             ) {
                 listOf("private" to "الخاص", "group" to "المجموعات",
                        "channel" to "القنوات").forEach { (key, label) ->
+                    // تبويبات متساوية العرض والارتفاع تماماً،
+                    // لا حبة على قد كلمتها (لقطة آرام).
                     Box(Modifier.weight(1f)) {
-                        SmallPill(text = label, active = tab == key) {
+                        SmallPill(text = label, active = tab == key,
+                            fillWidth = true) {
                             tab = key; selectedChat = null
                             personFilter = null; replyTarget = null
                             followLatest = true
@@ -707,7 +714,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it; personFilter = null; followLatest = true },
-                        placeholder = { Text("ابحث باسم مستخدم شخص…", color = Muted) },
+                        placeholder = { Text("ابحث باسم شخص أو كلمة بالرسائل…", color = Muted) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(16.dp),
@@ -720,7 +727,8 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        if (searchQuery.isBlank()) "" else "${visibleEvents.size}",
+                        if (searchQuery.isBlank()) ""
+                        else "${if (selectedChat != null) visibleEvents.size else tabChats.size}",
                         color = if (visibleEvents.isEmpty()) Red else GoldBright,
                         fontSize = 13.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, softWrap = false,
@@ -768,11 +776,11 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(tabChats.size,
-                            key = { i -> tabChats[i].chatId },
-                            contentType = { "chat" }) { i ->
-                            ChatRow(tabChats[i]) {
-                                selectedChat = tabChats[i]
+                        items(tabChats,
+                            key = { it.chatId },
+                            contentType = { "chat" }) { chat ->
+                            ChatRow(chat) {
+                                selectedChat = chat
                                 followLatest = true
                             }
                         }
@@ -814,12 +822,12 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(
-                            visibleEvents.size,
-                            key = { i -> visibleEvents[i].id.ifEmpty { "i$i" } },
-                            contentType = { i -> visibleEvents[i].kind },
-                        ) { i ->
+                            visibleEvents,
+                            key = { it.id.ifEmpty { "noid-${it.ts}-${it.who}" } },
+                            contentType = { it.kind },
+                        ) { event ->
                             EventBubble(
-                                visibleEvents[i],
+                                event,
                                 onAvatarLongPress = { menuEvent = it },
                                 onReply = { ev ->
                                     replyTarget = ev; mode = "direct"
@@ -1033,9 +1041,11 @@ private fun ChatRow(chat: MonitorChat, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
+private fun SmallPill(text: String, active: Boolean,
+                      fillWidth: Boolean = false, onClick: () -> Unit) {
     Box(
-        Modifier.clip(RoundedCornerShape(50))
+        (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .clip(RoundedCornerShape(50))
             .background(
                 if (active) Brush.horizontalGradient(listOf(Crimson, Color(0xFF7A5A1E)))
                 else Brush.horizontalGradient(listOf(Panel2, Panel2))
@@ -1043,11 +1053,13 @@ private fun SmallPill(text: String, active: Boolean, onClick: () -> Unit) {
             .border(0.8.dp, if (active) Gold else Line, RoundedCornerShape(50))
             .clickable { onClick() }
             .padding(horizontal = 13.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (active) Ivory else Muted,
             fontSize = 12.sp, fontWeight = FontWeight.Bold,
+            maxLines = 1, softWrap = false, textAlign = TextAlign.Center,
         )
     }
 }
@@ -1189,11 +1201,19 @@ private fun formatTime(ts: Long): String? = MonitorTime.format(ts)
 
 /** ذاكرة صور محدودة وفك بالخلفية حتى لا يعلّق التمرير. */
 object BitmapCache {
-    private val cache = android.util.LruCache<Int, androidx.compose.ui.graphics.ImageBitmap>(64)
-    fun get(b64: String) = if (b64.isEmpty()) null else cache.get(b64.hashCode())
+    // سقف بالكيلوبايت لا بالعدد: 64 صورة كاملة كانت تملأ
+    // ذاكرة العملية وتنهار على هاتف آرام.
+    private val cache = object :
+        android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(8 * 1024) {
+        override fun sizeOf(key: String,
+            value: androidx.compose.ui.graphics.ImageBitmap): Int =
+            maxOf(1, value.width * value.height * 4 / 1024)
+    }
+    private fun keyOf(b64: String) = b64.length.toString() + ":" + b64.hashCode()
+    fun get(b64: String) = if (b64.isEmpty()) null else cache.get(keyOf(b64))
     /** فك مصغّر بحد أبعاد: صورة كاملة الحجم بكل فقاعة كانت
      *  تملأ ذاكرة العملية وتنهار على هاتف آرام. */
-    fun decode(b64: String, maxDim: Int = 1024):
+    fun decode(b64: String, maxDim: Int = 640):
             androidx.compose.ui.graphics.ImageBitmap? {
         get(b64)?.let { return it }
         val bmp = runCatching {
@@ -1210,7 +1230,7 @@ object BitmapCache {
             android.graphics.BitmapFactory.decodeByteArray(
                 bytes, 0, bytes.size, opts)?.asImageBitmap()
         }.getOrNull()
-        if (bmp != null) cache.put(b64.hashCode(), bmp)
+        if (bmp != null) cache.put(keyOf(b64), bmp)
         return bmp
     }
 }
@@ -1265,6 +1285,34 @@ private fun MediaSticker(event: MonitorEvent) {
         }
     }
     val stickerBytes = bytes ?: return
+    // فك الملصق بالخلفية: فكه بخيط الواجهة كان يعلّق التمرير.
+    val drawable by produceState<android.graphics.drawable.Drawable?>(
+        initialValue = null, event.id) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    val source = android.graphics.ImageDecoder.createSource(
+                        java.nio.ByteBuffer.wrap(stickerBytes))
+                    android.graphics.ImageDecoder.decodeDrawable(source)
+                } else {
+                    android.graphics.drawable.BitmapDrawable(
+                        android.content.res.Resources.getSystem(),
+                        android.graphics.BitmapFactory.decodeByteArray(
+                            stickerBytes, 0, stickerBytes.size))
+                }
+            }.getOrNull()
+        }
+    }
+    val d = drawable ?: return
+    DisposableEffect(event.id) {
+        val anim = d as? android.graphics.drawable.AnimatedImageDrawable
+        anim?.apply {
+            repeatCount =
+                android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
+            start()
+        }
+        onDispose { runCatching { anim?.stop() } }
+    }
     androidx.compose.ui.viewinterop.AndroidView(
         factory = { ctx ->
             android.widget.ImageView(ctx).apply {
@@ -1272,26 +1320,7 @@ private fun MediaSticker(event: MonitorEvent) {
                 adjustViewBounds = true
             }
         },
-        update = { view ->
-            if (view.tag == event.id) return@AndroidView
-            view.tag = event.id
-            runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    val source = android.graphics.ImageDecoder.createSource(
-                        java.nio.ByteBuffer.wrap(stickerBytes))
-                    val drawable = android.graphics.ImageDecoder.decodeDrawable(source)
-                    view.setImageDrawable(drawable)
-                    (drawable as? android.graphics.drawable.AnimatedImageDrawable)
-                        ?.apply { repeatCount =
-                            android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
-                            start() }
-                } else {
-                    view.setImageBitmap(
-                        android.graphics.BitmapFactory.decodeByteArray(
-                            stickerBytes, 0, stickerBytes.size))
-                }
-            }
-        },
+        update = { view -> if (view.drawable !== d) view.setImageDrawable(d) },
         modifier = Modifier.fillMaxWidth().height(200.dp),
     )
 }
@@ -1299,6 +1328,7 @@ private fun MediaSticker(event: MonitorEvent) {
 /** بصمة بالمحادثة: مشغل ومدة وموجة، تشغيل/إيقاف بضغطة. */
 @Composable
 private fun MediaAudio(event: MonitorEvent) {
+    val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     var playing by remember(event.id) { mutableStateOf(false) }
     var progress by remember(event.id) { mutableStateOf(0f) }
@@ -1329,21 +1359,25 @@ private fun MediaAudio(event: MonitorEvent) {
                     if (playing) {
                         runCatching { player.pause() }; playing = false
                     } else {
-                        runCatching {
-                            if (progress == 0f) {
-                                val bytes = android.util.Base64.decode(
-                                    event.media, android.util.Base64.DEFAULT)
-                                val file = java.io.File(
-                                    context.cacheDir, "voice-" + event.id.hashCode() + ".ogg")
-                                file.writeBytes(bytes)
-                                player.reset()
-                                player.setDataSource(file.absolutePath)
-                                player.prepare()
-                                player.setOnCompletionListener {
-                                    playing = false; progress = 0f
+                        // فك/كتابة/تحضير بالخلفية لا بخيط الواجهة.
+                        scope.launch(Dispatchers.IO) {
+                            val ok = runCatching {
+                                if (progress == 0f) {
+                                    val bytes = android.util.Base64.decode(
+                                        event.media, android.util.Base64.DEFAULT)
+                                    val file = java.io.File(
+                                        context.cacheDir, "voice-" + event.id.hashCode() + ".ogg")
+                                    file.writeBytes(bytes)
+                                    player.reset()
+                                    player.setDataSource(file.absolutePath)
+                                    player.prepare()
+                                    player.setOnCompletionListener {
+                                        playing = false; progress = 0f
+                                    }
                                 }
-                            }
-                            player.start(); playing = true
+                                player.start(); true
+                            }.getOrDefault(false)
+                            if (ok) withContext(Dispatchers.Main) { playing = true }
                         }
                     }
                 },

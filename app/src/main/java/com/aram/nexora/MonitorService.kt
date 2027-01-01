@@ -136,6 +136,8 @@ class MonitorService : Service(), MonitorConnection.Listener {
         fresh: List<MonitorEvent>,
         fromSnapshot: Boolean,
     ) {
+        // لا قراءة/كتابة قرص مع كل لقطة: فقط عند وارد جديد فعلي.
+        if (seeded && fresh.none { it.kind == "incoming" }) return
         val prefs = getSharedPreferences("eren_monitor", Context.MODE_PRIVATE)
         val seen = prefs.getStringSet(seenKey, emptySet())!!.toMutableSet()
         if (!seeded) {

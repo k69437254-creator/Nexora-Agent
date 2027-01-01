@@ -29,6 +29,8 @@ class MqttClient(
     private val keepAliveSec: Int = 60,
 ) {
     interface Listener {
+        /** أي حزمة وصلت (PINGRESP أيضاً): دليل حياة الاتصال. */
+        fun onPacket() {}
         /** وصلت رسالة على موضوع مشترك فيه. */
         fun onMessage(topic: String, payload: ByteArray)
         /** انقطع الاتصال (سبب صادق، لا ادعاء). */
@@ -61,6 +63,7 @@ class MqttClient(
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val sock = factory.createSocket() as SSLSocket
         sock.tcpNoDelay = true
+        runCatching { sock.keepAlive = true }
         sock.connect(InetSocketAddress(host, port), timeoutMs)
         sock.soTimeout = timeoutMs
         sock.startHandshake()
@@ -141,6 +144,7 @@ class MqttClient(
         try {
             while (true) {
                 val packet = MqttPackets.readPacket(inp) ?: break
+                listener?.onPacket()
                 when (packet.type) {
                     MqttPackets.PUBLISH -> {
                         val msg = MqttPackets.parsePublish(packet)
