@@ -420,7 +420,7 @@ object MonitorConnection {
                        targetChat: MonitorChat? = null,
                        onResult: (Boolean) -> Unit) {
         val pairingCode = code ?: return onResult(false)
-        val target = publishTarget() ?: return onResult(false)
+        val client = publishTarget() ?: return onResult(false)
         val id = "cmd-" + System.currentTimeMillis() + "-" +
             SecureRandom().nextInt(1_000_000)
         val json = MonitorProtocol.buildCommand(
@@ -429,7 +429,7 @@ object MonitorConnection {
             .toByteArray(Charsets.UTF_8)
         val topic = MonitorCrypto.cmdTopic(pairingCode)
         val answered = java.util.concurrent.atomic.AtomicBoolean(false)
-        target.publish(topic, wire) { ok ->
+        client.publish(topic, wire) { ok ->
             if (ok && answered.compareAndSet(false, true)) onResult(true)
             else if (!ok && answered.compareAndSet(false, true))
                 onResult(false)

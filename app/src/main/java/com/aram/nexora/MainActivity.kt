@@ -1284,10 +1284,11 @@ private fun MediaSticker(event: MonitorEvent) {
             }.getOrNull()
         }
     }
-    val stickerBytes = bytes ?: return
     // فك الملصق بالخلفية: فكه بخيط الواجهة كان يعلّق التمرير.
+    // كل الـhooks قبل أي return حتى لا يتغير عددها بين رسم وآخر.
     val drawable by produceState<android.graphics.drawable.Drawable?>(
-        initialValue = null, event.id) {
+        initialValue = null, event.id, bytes) {
+        val stickerBytes = bytes ?: return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching {
                 if (android.os.Build.VERSION.SDK_INT >= 28) {
@@ -1303,8 +1304,8 @@ private fun MediaSticker(event: MonitorEvent) {
             }.getOrNull()
         }
     }
-    val d = drawable ?: return
-    DisposableEffect(event.id) {
+    val d = drawable
+    DisposableEffect(event.id, d) {
         val anim = d as? android.graphics.drawable.AnimatedImageDrawable
         anim?.apply {
             repeatCount =
@@ -1313,6 +1314,7 @@ private fun MediaSticker(event: MonitorEvent) {
         }
         onDispose { runCatching { anim?.stop() } }
     }
+    if (d == null) return
     androidx.compose.ui.viewinterop.AndroidView(
         factory = { ctx ->
             android.widget.ImageView(ctx).apply {
