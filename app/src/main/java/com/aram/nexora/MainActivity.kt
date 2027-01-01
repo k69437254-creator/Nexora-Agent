@@ -753,10 +753,10 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                 Text(
                     when {
                         aState?.complete == true ->
-                            "المحادثة كاملة: ${aState.total} رسالة"
+                            "المحادثة كاملة: ${aState?.total ?: shown} رسالة"
                         aState != null && aState.total > 0 ->
                             "جاري جلب المحادثة كاملة… ظهرت $shown " +
-                                "من ${aState.total} رسالة"
+                                "من ${aState?.total ?: shown} رسالة"
                         else -> "جاري جلب المحادثة كاملة… ظهرت $shown رسالة"
                     },
                     color = if (aState?.complete == true) Green
