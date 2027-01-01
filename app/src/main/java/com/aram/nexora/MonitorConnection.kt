@@ -596,7 +596,7 @@ object MonitorConnection {
                     val item = if (e.avatar.isNotEmpty() &&
                         !seenAvatar.add(e.who)) e.copy(avatar = "")
                         else e
-                    arr.put(MonitorCrypto.eventToJson(item))
+                    arr.put(MonitorProtocol.eventToJson(item))
                 }
                 val tmp = java.io.File(ctx.filesDir,
                     "eren_events_cache.json.tmp")
