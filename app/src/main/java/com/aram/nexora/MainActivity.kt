@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -479,6 +481,15 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     var chats by remember(code) { mutableStateOf<List<MonitorChat>>(emptyList()) }
     var selectedChat by remember(code) { mutableStateOf<MonitorChat?>(null) }
     val listState = rememberLazyListState()
+    // مكان قائمة المحادثات لكل تبويب يبقى محفوظاً: الخروج من
+    // محادثة يرجّع آرام لنفس مكانه بالقائمة، لا لبدايتها
+    // (القائمة كانت بلا حالة تمرير فتُبنى من الصفر كل رجوع).
+    val chatListStates = remember(code) {
+        HashMap<String, LazyListState>() }
+    val chatListState = chatListStates.getOrPut(tab) { LazyListState() }
+    var lastOpenedChatId by remember(code) {
+        mutableStateOf<Long?>(null) }
+    var archiveTick by remember(code) { mutableStateOf(0) }
     val tabChats = remember(tab, chats, events, searchQuery, searchOpen) {
         val all = ChatTabs.chatsFor(tab, chats, events)
         if (searchOpen && searchQuery.isNotBlank()) {
@@ -521,6 +532,10 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     if (chats != newChats) chats = newChats
                 }
             }
+            override fun onArchive(chatId: Long, total: Int,
+                receivedChunks: Int, chunks: Int, complete: Boolean) {
+                scope.launch(Dispatchers.Main) { archiveTick++ }
+            }
             override fun onState(isConnected: Boolean, newStatus: String) {
                 scope.launch(Dispatchers.Main) {
                     connected = isConnected; status = newStatus
@@ -542,8 +557,30 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
     // لمجرد أن رسائلها خرجت من آخر أحداث البث الحي.
     LaunchedEffect(selectedChat?.chatId, connected) {
         val sc = selectedChat
-        if (sc != null && connected)
-            MonitorConnection.requestArchive(sc.chatId)
+        if (sc != null && connected) {
+            // طلب يعاد حتى يثبت اكتمال الأرشيف بدفعات الخادم،
+            // فتظهر المحادثة كلها لا آخر رسائل اللقطة.
+            while (isActive &&
+                !MonitorConnection.archiveComplete(sc.chatId)) {
+                MonitorConnection.requestArchive(sc.chatId)
+                delay(6_000L)
+            }
+            archiveTick++
+        }
+    }
+    // الرجوع لقائمة المحادثات: نفس المحادثة التي فُتحت تبقى
+    // بمكانها أمام آرام، لا بداية القائمة.
+    LaunchedEffect(selectedChat, tab) {
+        if (selectedChat == null) {
+            val cid = lastOpenedChatId ?: return@LaunchedEffect
+            val index = tabChats.indexOfFirst { it.chatId == cid }
+            if (index >= 0) {
+                val visible = chatListState.layoutInfo
+                    .visibleItemsInfo.map { it.index }
+                if (index !in visible)
+                    chatListState.scrollToItem(index)
+            }
+        }
     }
     // طلب استثناء البطارية مرة واحدة صامتاً (بلا عبارة بالواجهة).
     LaunchedEffect(Unit) {
@@ -706,6 +743,29 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                         Text("بلا صلاحية نشر", color = Red, fontSize = 11.sp)
                 }
             }
+            selectedChat?.let { sc ->
+                // اكتمال المحادثة ظاهر بعددها: جلب جارٍ حتى تصل
+                // كل الدفعات، ثم «كاملة» بعدد رسائلها الحقيقي.
+                val aState = remember(sc.chatId, archiveTick,
+                    visibleEvents.size) {
+                    MonitorConnection.archiveState(sc.chatId) }
+                val shown = visibleEvents.size
+                Text(
+                    when {
+                        aState?.complete == true ->
+                            "المحادثة كاملة: ${aState.total} رسالة"
+                        aState != null && aState.total > 0 ->
+                            "جاري جلب المحادثة كاملة… ظهرت $shown " +
+                                "من ${aState.total} رسالة"
+                        else -> "جاري جلب المحادثة كاملة… ظهرت $shown رسالة"
+                    },
+                    color = if (aState?.complete == true) Green
+                        else GoldBright,
+                    fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp),
+                )
+            }
             if (searchOpen) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -772,6 +832,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                     }
                 } else {
                     LazyColumn(
+                        state = chatListState,
                         modifier = Modifier.weight(1f).fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -780,6 +841,7 @@ private fun MonitorRoom(code: String, onChangeCode: () -> Unit) {
                             key = { it.chatId },
                             contentType = { "chat" }) { chat ->
                             ChatRow(chat) {
+                                lastOpenedChatId = chat.chatId
                                 selectedChat = chat
                                 followLatest = true
                             }
@@ -1092,9 +1154,14 @@ private fun EventBubble(
                 AvatarCircle(event, isEren = !isOwner)
                 Spacer(Modifier.width(8.dp))
             }
+            // ذيل الفقاعة جهة صورة صاحبها: إيرين يميناً والأشخاص
+            // يساراً، لا شكل واحد معكوس على الطرفين.
+            val bubbleShape = if (isEren)
+                RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp)
+            else RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp)
             Column(
                 Modifier.fillMaxWidth(0.82f)
-                    .clip(RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp))
+                    .clip(bubbleShape)
                     .background(
                         if (isEren) Brush.verticalGradient(
                             listOf(Color(0xE63A0E18), Color(0xE61A0810))
@@ -1106,7 +1173,7 @@ private fun EventBubble(
                         0.9.dp,
                         if (isEren) Gold.copy(alpha = 0.55f)
                         else Line.copy(alpha = 0.9f),
-                        RoundedCornerShape(20.dp, 20.dp, 20.dp, 6.dp),
+                        bubbleShape,
                     )
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
@@ -1143,7 +1210,16 @@ private fun EventBubble(
                     event.mediaType != "sticker" && event.mediaType != "animation" &&
                     !(event.media.isNotEmpty() && event.text.trimStart().startsWith("["))) {
                     Spacer(Modifier.height(4.dp))
-                    Text(event.text, color = Ivory, fontSize = 15.sp, lineHeight = 23.sp)
+                    // نص إنجليزي يُقرأ يساراً لليمين بمحاذاته،
+                    // وعربي يميناً لليسار؛ لا فقاعة معكوسة.
+                    val ltr = BubbleLayout.textIsLtr(event.text)
+                    Text(event.text, color = Ivory, fontSize = 15.sp,
+                        lineHeight = 23.sp,
+                        textAlign = TextAlign.Start,
+                        style = TextStyle(textDirection =
+                            if (ltr) TextDirection.ContentOrLtr
+                            else TextDirection.ContentOrRtl),
+                        modifier = Modifier.fillMaxWidth())
                 }
             }
             if (!isEren) {

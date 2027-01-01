@@ -122,6 +122,21 @@ object ChatTabs {
         events.filter { it.chatId == chat.chatId }
 }
 
+/** اتجاه فقاعة الرسالة بحسب محتواها: نص إنجليزي داخل واجهة
+ *  عربية كان يظهر معكوساً (محاذاة يمين ونقطة ببداية السطر). */
+object BubbleLayout {
+    fun textIsLtr(text: String): Boolean {
+        var latin = 0; var arabic = 0
+        for (c in text) {
+            when {
+                c in 'a'..'z' || c in 'A'..'Z' -> latin++
+                c in '\u0600'..'\u06FF' -> arabic++
+            }
+        }
+        return latin > arabic
+    }
+}
+
 /** وقت عربي بنظام 12 ساعة بأرقام عربية وصباحاً/مساءً. */
 object MonitorTime {
     // منسّق واحد معاد استعماله: بناؤه لكل فقاعة بكل إعادة رسم
@@ -148,6 +163,7 @@ object NotificationGate {
 
 /** مخزن أحداث بدedupe ودمج snapshot دون فقدان أحداث حية أحدث. */
 class EventStore {
+    companion object { const val MAX_EVENTS = 6000 }
     private val byId = LinkedHashMap<String, MonitorEvent>()
     private var cachedAll: List<MonitorEvent>? = null
     @Synchronized fun add(event: MonitorEvent): Boolean {
@@ -169,9 +185,16 @@ class EventStore {
             return false
         }
         byId[event.id.ifEmpty { "noid-${event.ts}-${byId.size}" }] = event
-        // سقف أخف: 4000 حدث بوسائط base64 كان يخنق ذاكرة
-        // الهاتف وينهار التطبيق. الأرشيف الكامل عند الخادم.
-        while (byId.size > 800) byId.remove(byId.keys.first())
+        // سقف نصي واسع: المحادثات كلها تظهر لا آخر رسالة فقط.
+        // الوسائط الثقيلة مقصوصة أصلاً بآخر 12 حدثاً عند العرض،
+        // فالنص وحده خفيف. الطرد بالأقدم زمنياً لا بترتيب الوصول،
+        // حتى لا يطرد أرشيف محادثة فُتحت تواً رسائل غيرها الحديثة
+        // ولا العكس.
+        while (byId.size > MAX_EVENTS) {
+            val oldest = byId.values.minByOrNull { it.ts } ?: break
+            byId.remove(oldest.id.ifEmpty {
+                byId.entries.firstOrNull { it.value === oldest }?.key })
+        }
         cachedAll = null
         return true
     }
@@ -182,7 +205,13 @@ class EventStore {
         // صورة المرسل الواحد تظهر على كل رسائله، لا آخرها فقط:
         // أحدث صورة معروفة لكل اسم تُطبَّق على أحداثه بلا صورة.
         val avatars = HashMap<String, String>()
-        byId.values.forEach { if (it.avatar.isNotEmpty()) avatars[it.who] = it.avatar }
+        byId.values.forEach {
+            if (it.avatar.isNotEmpty()) {
+                avatars["${it.chatId}|${it.who}"] = it.avatar
+                if (it.username.isNotEmpty())
+                    avatars["@${it.username}"] = it.avatar
+            }
+        }
         val sorted = byId.values.sortedBy { it.ts }
         // الوسائط الثقيلة لآخر 24 حدثاً فقط بالذاكرة، والباقي
         // نصه ووقته وصورته بلا base64 يخنق العملية.
@@ -190,8 +219,12 @@ class EventStore {
             .takeLast(12).map { it.id }.toHashSet()
         val result = sorted.map {
             var e = it
-            if (e.avatar.isEmpty() && avatars.containsKey(e.who))
-                e = e.copy(avatar = avatars[e.who]!!)
+            if (e.avatar.isEmpty()) {
+                val found = avatars["${e.chatId}|${e.who}"]
+                    ?: if (e.username.isNotEmpty())
+                        avatars["@${e.username}"] else null
+                if (found != null) e = e.copy(avatar = found)
+            }
             if (e.media.isNotEmpty() && e.id !in mediaIds)
                 e = e.copy(media = "")
             e
@@ -200,6 +233,34 @@ class EventStore {
         return result
     }
     @Synchronized fun ids(): Set<String> = byId.keys.toSet()
+    @Synchronized fun countFor(chatId: Long): Int =
+        byId.values.count { it.chatId == chatId }
+}
+
+/**
+ * تتبع اكتمال أرشيف محادثة: دفعات الخادم تحمل total/chunk/chunks،
+ * فلا يُعدّ الأرشيف كاملاً حتى تصل كل دفعة. طلب واحد أعمى كان
+ * يضيع على شبكة متذبذبة فتبقى المحادثة آخر 3 رسائل من اللقطة.
+ */
+object ArchiveTracker {
+    data class State(
+        val total: Int = -1,
+        val chunks: Int = -1,
+        val received: Set<Int> = emptySet(),
+    ) {
+        val complete: Boolean
+            get() = total >= 0 && chunks > 0 &&
+                received.size >= chunks
+    }
+    fun onChunk(old: State?, total: Int, chunk: Int,
+                chunks: Int): State {
+        if (total < 0 || chunks <= 0 || chunk < 0)
+            return old ?: State()
+        // جولة جديدة (total تغيّر) تبدأ عدّاً جديداً.
+        val base = if (old != null && old.total == total &&
+            old.chunks == chunks) old.received else emptySet()
+        return State(total, chunks, base + chunk)
+    }
 }
 
 /**
@@ -213,6 +274,8 @@ object MonitorConnection {
         fun onEvents(events: List<MonitorEvent>, fresh: List<MonitorEvent>, fromSnapshot: Boolean)
         fun onState(connected: Boolean, status: String)
         fun onChats(chats: List<MonitorChat>) {}
+        fun onArchive(chatId: Long, total: Int, receivedChunks: Int,
+                      chunks: Int, complete: Boolean) {}
     }
 
     private val brokers = listOf("broker.emqx.io", "broker-cn.emqx.io")
@@ -235,6 +298,16 @@ object MonitorConnection {
     @Volatile private var kickGeneration = 0
     @Volatile private var lastProgressAt: Long = System.currentTimeMillis()
     @Volatile private var lastKickAt: Long = 0L
+    private val archiveStates = HashMap<Long, ArchiveTracker.State>()
+    private val archiveRetryLoops = HashSet<Long>()
+    @Volatile private var appContext: Context? = null
+    @Volatile private var cacheLoaded = false
+    @Volatile private var lastCacheSaveAt = 0L
+
+    fun archiveState(chatId: Long): ArchiveTracker.State? =
+        synchronized(this) { archiveStates[chatId] }
+    fun archiveComplete(chatId: Long): Boolean =
+        archiveState(chatId)?.complete == true
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -247,6 +320,8 @@ object MonitorConnection {
 
     @Synchronized
     fun start(context: Context, pairingCode: String) {
+        appContext = context.applicationContext
+        loadCacheOnce()
         if (code == pairingCode && clients.isNotEmpty()) return
         stopLocked()
         code = pairingCode
@@ -333,10 +408,30 @@ object MonitorConnection {
                                     runCatching { it.onChats(chatList) } }
                             }
                             val fresh = store.addSnapshot(incoming.events)
+                            if (incoming.archiveChatId != null) {
+                                val cid = incoming.archiveChatId
+                                val state = synchronized(this@MonitorConnection) {
+                                    val next = ArchiveTracker.onChunk(
+                                        archiveStates[cid],
+                                        incoming.archiveTotal,
+                                        incoming.archiveChunk,
+                                        incoming.archiveChunks)
+                                    archiveStates[cid] = next
+                                    next
+                                }
+                                listeners.forEach { runCatching {
+                                    it.onArchive(cid, state.total,
+                                        state.received.size,
+                                        state.chunks, state.complete) } }
+                                scheduleCacheSave()
+                            }
                             if (fresh.isNotEmpty()) emit(fresh, true)
                         }
                         is MonitorProtocol.Incoming.Single -> {
-                            if (store.add(incoming.event)) emit(listOf(incoming.event), false)
+                            if (store.add(incoming.event)) {
+                                scheduleCacheSave()
+                                emit(listOf(incoming.event), false)
+                            }
                         }
                         MonitorProtocol.Incoming.Invalid -> Unit
                     }
@@ -364,6 +459,14 @@ object MonitorConnection {
                     val wire = MonitorCrypto.seal(key, """{"kind":"snapshot_request"}""")
                     client.publish(MonitorCrypto.cmdTopic(pairingCode),
                         wire.toByteArray(Charsets.UTF_8)) { }
+                    // أرشيفات طُلبت ولم تكتمل تُطلب من جديد عند
+                    // رجوع الاتصال، لا تبقى المحادثة ناقصة.
+                    val pending = synchronized(this@MonitorConnection) {
+                        archiveStates.entries
+                            .filter { !it.value.complete }
+                            .map { it.key }
+                    }
+                    pending.forEach { requestArchive(it) }
                 }
                 done.await()
             } catch (e: Exception) {
@@ -403,15 +506,105 @@ object MonitorConnection {
         clients.entries.firstOrNull { it.key in connectedHosts }?.value
     }
 
-    /** طلب أرشيف محادثة من الخادم؛ الرد يصل أحداثاً تُدمج. */
+    /**
+     * طلب أرشيف محادثة كاملاً مع إعادة حتى الاكتمال المثبت
+     * بدفعات الخادم. يُنشر على كل وسيط متصل (الخادم يرد على
+     * الاثنين والأحداث تُدمج بلا تكرار)، ويُعاد كل 4 ثوانٍ
+     * حتى تصل كل الدفعات أو تنتهي المحاولات، فلا تضيع
+     * المحادثة الكاملة بطلب واحد على شبكة متذبذبة.
+     */
     fun requestArchive(chatId: Long) {
         val pairingCode = code ?: return
-        val target = publishTarget() ?: return
+        if (archiveComplete(chatId)) return
+        synchronized(this) {
+            if (chatId !in archiveStates)
+                archiveStates[chatId] = ArchiveTracker.State()
+            if (!archiveRetryLoops.add(chatId)) {
+                publishArchiveRequest(pairingCode, chatId)
+                return
+            }
+        }
+        thread(name = "eren-archive-$chatId", isDaemon = true) {
+            try {
+                var attempts = 0
+                while (code == pairingCode &&
+                    !archiveComplete(chatId) && attempts < 20) {
+                    publishArchiveRequest(pairingCode, chatId)
+                    attempts++
+                    Thread.sleep(4_000L)
+                }
+            } finally {
+                synchronized(this@MonitorConnection) {
+                    archiveRetryLoops.remove(chatId)
+                }
+            }
+        }
+    }
+
+    private fun publishArchiveRequest(pairingCode: String, chatId: Long) {
+        val targets = synchronized(this) {
+            clients.entries.filter { it.key in connectedHosts }
+                .map { it.value }
+        }
+        if (targets.isEmpty()) return
         val wire = MonitorCrypto.seal(
             MonitorCrypto.deriveKey(pairingCode),
             MonitorProtocol.buildArchiveRequest(chatId))
             .toByteArray(Charsets.UTF_8)
-        target.publish(MonitorCrypto.cmdTopic(pairingCode), wire) { }
+        targets.forEach {
+            it.publish(MonitorCrypto.cmdTopic(pairingCode), wire) { }
+        }
+    }
+
+    // -- حفظ المحادثات كاملة على الهاتف --
+    // أرشيف جُلب مرة يبقى ظاهراً كاملاً بعد إغلاق التطبيق
+    // وفتحه وحتى بلا اتصال، لا يرجع لآخر 3 رسائل من اللقطة.
+    private fun loadCacheOnce() {
+        if (cacheLoaded) return
+        cacheLoaded = true
+        val ctx = appContext ?: return
+        thread(name = "eren-cache-load", isDaemon = true) {
+            runCatching {
+                val file = java.io.File(ctx.filesDir,
+                    "eren_events_cache.json")
+                if (!file.exists()) return@runCatching
+                val arr = org.json.JSONArray(file.readText())
+                val events = ArrayList<MonitorEvent>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    MonitorProtocol.parseEvent(item)?.let { events.add(it) }
+                }
+                if (events.isNotEmpty()) {
+                    val fresh = store.addSnapshot(events)
+                    if (fresh.isNotEmpty()) emit(fresh, true)
+                }
+            }
+        }
+    }
+
+    private fun scheduleCacheSave() {
+        val now = System.currentTimeMillis()
+        if (now - lastCacheSaveAt < 5_000L) return
+        lastCacheSaveAt = now
+        val ctx = appContext ?: return
+        thread(name = "eren-cache-save", isDaemon = true) {
+            runCatching {
+                val arr = org.json.JSONArray()
+                // صورة واحدة لكل مرسل بالحفظ، لا مكررة بكل رسالة.
+                val seenAvatar = HashSet<String>()
+                store.all().forEach { e ->
+                    val item = if (e.avatar.isNotEmpty() &&
+                        !seenAvatar.add(e.who)) e.copy(avatar = "")
+                        else e
+                    arr.put(MonitorCrypto.eventToJson(item))
+                }
+                val tmp = java.io.File(ctx.filesDir,
+                    "eren_events_cache.json.tmp")
+                tmp.writeText(arr.toString())
+                tmp.renameTo(java.io.File(ctx.filesDir,
+                    "eren_events_cache.json"))
+            }
+        }
     }
 
     /** إرسال أمر عبر أي وسيط متصل؛ نجاح فقط بعد PUBACK. */

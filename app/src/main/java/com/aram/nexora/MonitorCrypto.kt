@@ -194,8 +194,16 @@ object MonitorProtocol {
     /** نتيجة فك رسالة واردة من قناة الأحداث. */
     sealed interface Incoming {
         data class Single(val event: MonitorEvent) : Incoming
-        data class Snapshot(val events: List<MonitorEvent>,
-                            val chats: List<MonitorChat> = emptyList()) : Incoming
+        data class Snapshot(
+            val events: List<MonitorEvent>,
+            val chats: List<MonitorChat> = emptyList(),
+            // معلومات اكتمال أرشيف محادثة: التطبيق يعيد الطلب
+            // حتى تصل كل الدفعات، لا يكتفي بآخر رسائل اللقطة.
+            val archiveChatId: Long? = null,
+            val archiveTotal: Int = -1,
+            val archiveChunk: Int = -1,
+            val archiveChunks: Int = -1,
+        ) : Incoming
         data object Invalid : Incoming
     }
 
@@ -230,13 +238,21 @@ object MonitorProtocol {
                     avatar = c.optString("avatar"),
                 ))
             }
-            return Incoming.Snapshot(events, chats)
+            val isArchive = obj.optString("kind") == "archive"
+            return Incoming.Snapshot(
+                events, chats,
+                archiveChatId = if (isArchive && obj.has("chat_id"))
+                    obj.optLong("chat_id") else null,
+                archiveTotal = if (isArchive) obj.optInt("total", -1) else -1,
+                archiveChunk = if (isArchive) obj.optInt("chunk", -1) else -1,
+                archiveChunks = if (isArchive) obj.optInt("chunks", -1) else -1,
+            )
         }
         val event = parseEvent(obj) ?: return Incoming.Invalid
         return Incoming.Single(event)
     }
 
-    private fun parseEvent(obj: JSONObject): MonitorEvent? {
+    fun parseEvent(obj: JSONObject): MonitorEvent? {
         val id = obj.optString("id")
         val text = obj.optString("text")
         if (id.isEmpty() && text.isEmpty()) return null
@@ -258,6 +274,25 @@ object MonitorProtocol {
             chatTitle = obj.optString("chat_title"),
             chatType = obj.optString("chat_type"),
         )
+    }
+
+    /** حدث إلى JSON لحفظ المحادثات كاملة على الهاتف نفسه. */
+    fun eventToJson(e: MonitorEvent): JSONObject {
+        val o = JSONObject()
+            .put("id", e.id).put("ts", e.ts).put("kind", e.kind)
+            .put("who", e.who).put("text", e.text)
+            .put("username", e.username)
+            .put("chat_title", e.chatTitle)
+            .put("chat_type", e.chatType)
+            .put("media_type", e.mediaType)
+            .put("duration", e.duration)
+        // الصورة الشخصية صغيرة وتُحفظ؛ الوسائط الثقيلة لا تُحفظ
+        // على القرص حتى لا تمتلئ ذاكرة الهاتف.
+        if (e.avatar.isNotEmpty() && e.avatar.length < 60_000)
+            o.put("avatar", e.avatar)
+        e.chatId?.let { o.put("chat_id", it) }
+        e.messageId?.let { o.put("message_id", it) }
+        return o
     }
 
     /** طلب أرشيف محادثة واحدة من الخادم عند فتحها بالتطبيق. */

@@ -142,11 +142,13 @@ class ChatTabsTest {
 
     @org.junit.Test fun storeCapsEventsAndOldMedia() {
         val store = EventStore()
-        for (i in 1..1500) store.add(MonitorEvent(
+        for (i in 1..6500) store.add(MonitorEvent(
             "e$i", i.toLong(), "incoming", "شخص", "نص",
             mediaType = "image", media = "QUJD", chatId = 777))
         val all = store.all()
-        org.junit.Assert.assertEquals(800, all.size)
+        // المحادثات كلها تظهر: سقف نصي 6000 لا 800 يطرد الأرشيف.
+        org.junit.Assert.assertEquals(6000, all.size)
+        org.junit.Assert.assertEquals(6000, store.countFor(777))
         org.junit.Assert.assertEquals(12, all.count { it.media.isNotEmpty() })
         org.junit.Assert.assertTrue(all.all { it.ts > 0 })
     }
@@ -170,5 +172,45 @@ class MonitorSearchUnionTest {
             MonitorSearch.chatIdsMatching(events, "برشلونه"))
         org.junit.Assert.assertEquals(setOf(888L),
             MonitorSearch.chatIdsMatching(events, "h_user"))
+    }
+}
+
+class ArchiveCompleteTest {
+    @org.junit.Test fun trackerNeedsEveryChunk() {
+        var st = ArchiveTracker.onChunk(null, 60, 0, 2)
+        org.junit.Assert.assertFalse(st.complete)
+        st = ArchiveTracker.onChunk(st, 60, 0, 2)
+        org.junit.Assert.assertFalse(st.complete)
+        st = ArchiveTracker.onChunk(st, 60, 1, 2)
+        org.junit.Assert.assertTrue(st.complete)
+        // جولة جديدة بعدد مختلف تبدأ من الصفر.
+        st = ArchiveTracker.onChunk(st, 61, 0, 2)
+        org.junit.Assert.assertFalse(st.complete)
+    }
+    @org.junit.Test fun archivePayloadCarriesCompleteness() {
+        val json = """{"kind":"archive","chat_id":7051060350,"total":60,"chunk":0,"chunks":1,"events":[{"id":"h1","ts":1,"kind":"incoming","who":"JoJo","text":"hi","chat_id":7051060350}]}"""
+        val incoming = MonitorProtocol.parseIncoming(json)
+            as MonitorProtocol.Incoming.Snapshot
+        org.junit.Assert.assertEquals(7051060350L, incoming.archiveChatId)
+        org.junit.Assert.assertEquals(60, incoming.archiveTotal)
+        org.junit.Assert.assertEquals(1, incoming.events.size)
+    }
+    @org.junit.Test fun bubbleTextDirectionByContent() {
+        org.junit.Assert.assertTrue(
+            BubbleLayout.textIsLtr("That's between him and his conscience."))
+        org.junit.Assert.assertFalse(
+            BubbleLayout.textIsLtr("هلا بيك شلونك اليوم"))
+        org.junit.Assert.assertFalse(BubbleLayout.textIsLtr(""))
+    }
+    @org.junit.Test fun fullChatArchiveSurvivesStore() {
+        // محادثة 60 رسالة + لقطات محادثات أخرى: لا تُطرد.
+        val store = EventStore()
+        for (i in 1..60) store.add(MonitorEvent(
+            "hist-$i", i.toLong(), "incoming", "JoJo", "رسالة $i",
+            chatId = 7051060350))
+        for (c in 1..50) for (i in 1..3) store.add(MonitorEvent(
+            "snap-$c-$i", 1000L + c * 10 + i, "incoming", "شخص",
+            "نص", chatId = c.toLong()))
+        org.junit.Assert.assertEquals(60, store.countFor(7051060350))
     }
 }
